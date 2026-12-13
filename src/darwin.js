@@ -1,13 +1,32 @@
 /**
- * macOS-specific service management implementation
+ * macOS: launchd.
+ *
+ * A system service is a LaunchDaemon (/Library/LaunchDaemons, the system domain, root). A
+ * service of a user is a LaunchAgent (~/Library/LaunchAgents, the gui/<uid> domain of that user).
+ *
+ * How the actions map, each tried on macOS 27:
+ *   register    write the plist; autoStart: enable and bootstrap (RunAtLoad starts it), else
+ *               disable, and do not load it. A loaded job with KeepAlive starts at once whatever
+ *               RunAtLoad says, so not loading it is the only way it does not run.
+ *   start       enable, bootstrap when not loaded, kickstart when not running
+ *   stop        bootout. `launchctl stop` and `launchctl kill` end the process, and launchd
+ *               starts it again (KeepAlive); only unloading stops it. A service that does not
+ *               start by itself is disabled again, so the next login does not load it.
+ *   status      launchctl print: 113 when not loaded; state, pid and last exit code otherwise.
+ *               Readable for a system service without root.
+ *   logs        the StandardOutPath and StandardErrorPath files the plist names
+ *
+ * queries: how does @fnet/service stop a launchd service · why does launchctl stop not stop it ·
+ * where is the plist of a service · LaunchAgent or LaunchDaemon
  */
 
-import { exec, execSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { ErrorCode, fail, failedCommand } from './core/errors.js';
+import { run, isRoot, sleep } from './core/run.js';
+import { renderPlist } from './darwin/plist.js';
 
-// Service status constants
 export const ServiceStatus = {
   RUNNING: 'running',
   STOPPED: 'stopped',
@@ -15,594 +34,337 @@ export const ServiceStatus = {
   UNKNOWN: 'unknown'
 };
 
+const LAUNCHCTL = '/bin/launchctl';
+const PLUTIL = '/usr/bin/plutil';
+const NOT_LOADED = 113;
+
+const where = (name, system) => {
+  const home = os.homedir();
+  return {
+    domain: system ? 'system' : `gui/${os.userInfo().uid}`,
+    plist: system ? `/Library/LaunchDaemons/${name}.plist` : path.join(home, 'Library/LaunchAgents', `${name}.plist`),
+    logs: system ? path.join('/Library/Logs/fnet-service', name) : path.join(home, 'Library/Logs/fnet-service', name)
+  };
+};
+
+const target = (name, system) => `${where(name, system).domain}/${name}`;
+
 /**
- * Helper function to check file existence and log warnings
- * @param {string} filePath - Path to check
- * @param {boolean} shouldExist - Whether the file should exist
- * @param {string} action - Action being performed
- * @returns {boolean} - Whether the check passed
+ * A system service is changed by root only; a service of a user by that user, not by root
+ * (under sudo, the home and the uid would be root's, and the service would be registered for
+ * root).
  */
-const checkFileExists = (filePath, shouldExist, action) => {
-  const fileExists = fs.existsSync(filePath);
-  if (shouldExist && !fileExists) {
-    console.error(`Error: ${filePath} not found for action "${action}".`);
-    return false;
-  } else if (!shouldExist && fileExists) {
-    console.error(`Warning: ${filePath} already exists for action "${action}".`);
-    return false;
+const mayChange = (name, system, action) => {
+  if (system && !isRoot()) {
+    fail(
+      ErrorCode.NEEDS_ROOT,
+      `The service '${name}' is a system service (a LaunchDaemon), and ${action} needs root. Run it as root (sudo), or use system: false for a service of this user.`
+    );
   }
-  return true;
+  if (!system && isRoot()) {
+    fail(
+      ErrorCode.INVALID,
+      `The service '${name}' is a service of a user (system: false), and this process runs as root: it would belong to root. Run it as the user, without sudo.`
+    );
+  }
+};
+
+/** The plist, read as JSON, or null. */
+const readPlist = async (file) => {
+  if (!fs.existsSync(file)) return null;
+  const result = await run(PLUTIL, ['-convert', 'json', '-o', '-', file]);
+  if (result.code !== 0) return null;
+  try {
+    return JSON.parse(result.stdout);
+  } catch {
+    return null;
+  }
+};
+
+/** What launchctl print says of a loaded job, or null when it is not loaded. */
+const describe = async (name, system) => {
+  const result = await run(LAUNCHCTL, ['print', target(name, system)]);
+  if (result.code === NOT_LOADED || result.code !== 0) return null;
+  // The job's own fields are indented with one tab; nested blocks with more.
+  const field = (key) => result.stdout.match(new RegExp(`^\\t${key} = (.*)$`, 'm'))?.[1]?.trim();
+  const pid = Number.parseInt(field('pid') ?? '', 10);
+  const exit = field('last exit code');
+  const lastExitCode = exit && /^-?\d+$/.test(exit) ? Number(exit) : null;
+  return {
+    state: field('state') ?? 'unknown',
+    pid: Number.isInteger(pid) ? pid : null,
+    lastExitCode,
+    signal: field('last terminating signal') ?? null
+  };
 };
 
 /**
- * Get service status on macOS
- * @param {string} name - Service name
- * @param {boolean} system - Whether the service is system-wide
- * @returns {Promise<string>} - Service status
+ * Whether launchd keeps the job disabled (launchctl print-disabled). Enabling is written only
+ * when it is, so a register does not leave an override behind for every name.
  */
+const isDisabled = async (name, system) => {
+  const result = await run(LAUNCHCTL, ['print-disabled', where(name, system).domain]);
+  const escaped = name.replace(/[.]/g, '\\.');
+  return new RegExp(`"${escaped}" => (true|disabled)`).test(result.stdout);
+};
+
+const enable = async (name, system) => {
+  if (await isDisabled(name, system)) {
+    const result = await run(LAUNCHCTL, ['enable', target(name, system)]);
+    if (result.code !== 0) failedCommand(`Enabling the service '${name}'`, result);
+  }
+};
+
+const statusOf = (loaded, registered) => {
+  if (!loaded) return registered ? ServiceStatus.STOPPED : ServiceStatus.UNKNOWN;
+  if (loaded.state === 'running') return ServiceStatus.RUNNING;
+  if ((loaded.lastExitCode !== null && loaded.lastExitCode !== 0) || loaded.signal) return ServiceStatus.FAILED;
+  return ServiceStatus.STOPPED;
+};
+
+/** Gives the status of a service: running, stopped, failed, or unknown when it is not there. */
 export const getServiceStatus = async (name, system = true) => {
+  const loaded = await describe(name, system);
+  return statusOf(loaded, fs.existsSync(where(name, system).plist));
+};
+
+const tail = (file, lines) => {
   try {
-    const sudo = system ? 'sudo ' : '';
-
-    try {
-      // Try direct service lookup first
-      const macStatus = execSync(`${sudo}launchctl list "${name}" 2>/dev/null`).toString();
-
-      // If we get here, the service exists
-      // Check if it has a PID (running)
-      if (macStatus.includes('"PID" = ')) {
-        return ServiceStatus.RUNNING;
-      }
-      return ServiceStatus.STOPPED;
-    } catch (directError) {
-      // Direct lookup failed, try grep approach
-      try {
-        const grepResult = execSync(`${sudo}launchctl list | grep "${name}"`).toString().trim();
-
-        if (!grepResult) {
-          return ServiceStatus.UNKNOWN;
-        }
-
-        // Parse: PID  Status  Label
-        const [pid] = grepResult.split(/\s+/);
-        return pid && pid !== '-' && parseInt(pid) > 0 ? ServiceStatus.RUNNING : ServiceStatus.STOPPED;
-      } catch (grepError) {
-        return ServiceStatus.UNKNOWN;
-      }
-    }
-  } catch (error) {
-    console.error(`Error getting macOS service status: ${error.message}`);
-    return ServiceStatus.UNKNOWN;
+    const text = fs.readFileSync(file, 'utf8');
+    return text.split('\n').filter((line, index, all) => line !== '' || index < all.length - 1).slice(-lines).join('\n');
+  } catch {
+    return null;
   }
 };
 
 /**
- * Check service health on macOS
- * @param {string} name - Service name
- * @param {boolean} system - Whether the service is system-wide
- * @returns {Promise<Object>} - Health information
+ * The last lines of what the service wrote: its stdout and stderr files. A plist written by
+ * 0.1.x names no files; then the unified log of the program is read, as 0.1.x did.
  */
+export const getServiceLogs = async (name, lines = 50, system = true) => {
+  const plist = (await readPlist(where(name, system).plist)) ?? (await readPlist(where(name, !system).plist));
+  const parts = [];
+  const out = plist?.StandardOutPath;
+  const err = plist?.StandardErrorPath;
+  if (err) {
+    const text = tail(err, lines);
+    if (text) parts.push(`--- stderr (${err}) ---\n${text}`);
+  }
+  if (out && out !== err) {
+    const text = tail(out, lines);
+    if (text) parts.push(`--- stdout (${out}) ---\n${text}`);
+  }
+  if (parts.length > 0) return parts.join('\n');
+  if (out || err) return 'No logs found.';
+
+  // A plist written by 0.1.x names no log files: the unified log of its program is all there is.
+  const program = plist?.ProgramArguments?.[0] ?? plist?.Program;
+  if (program) {
+    const result = await run('/usr/bin/log', [
+      'show', '--last', '1h', '--style', 'compact',
+      '--predicate', `process == "${path.basename(program).replace(/["\\]/g, '')}"`
+    ], { timeout: 30_000 });
+    const text = result.stdout.split('\n').filter((line) => line && !line.startsWith('Timestamp')).slice(-lines).join('\n');
+    if (text) return text;
+  }
+  return 'No logs found.';
+};
+
+/** Health: the status, with the pid and the last exit code, and the logs when it is not running. */
 export const checkServiceHealth = async (name, system = true) => {
-  try {
-    const status = await getServiceStatus(name, system);
-    const result = {
-      healthy: status === ServiceStatus.RUNNING,
-      status,
-      timestamp: new Date().toISOString()
-    };
-
-    // If not healthy, attach recent logs for diagnostics
-    if (!result.healthy) {
-      try {
-        const logs = await getServiceLogs(name, 20);
-        result.logs = logs;
-      } catch (_) { /* ignore log errors */ }
-    }
-
-    return result;
-  } catch (error) {
-    return {
-      healthy: false,
-      status: ServiceStatus.UNKNOWN,
-      error: error.message,
-      timestamp: new Date().toISOString()
-    };
-  }
+  const loaded = await describe(name, system);
+  const status = statusOf(loaded, fs.existsSync(where(name, system).plist));
+  const result = {
+    healthy: status === ServiceStatus.RUNNING,
+    status,
+    pid: loaded?.pid ?? null,
+    lastExitCode: loaded?.lastExitCode ?? null,
+    timestamp: new Date().toISOString()
+  };
+  if (!result.healthy && status !== ServiceStatus.UNKNOWN) result.logs = await getServiceLogs(name, 20, system);
+  return result;
 };
 
-/**
- * Get service logs on macOS
- * @param {string} name - Service name
- * @param {number} lines - Number of log lines to return
- * @returns {Promise<string>} - Service logs
- */
-export const getServiceLogs = async (name, lines = 50) => {
-  try {
-    // macOS uses unified logging system (log show)
-    const logs = execSync(
-      `log show --predicate 'senderImagePath CONTAINS "${name}" OR subsystem == "${name}"' --last 1h --style compact 2>/dev/null | tail -${lines}`
-    ).toString().trim();
-
-    if (logs) return logs;
-
-    // Fallback: check stderr/stdout log files if configured in plist
-    const plistPaths = [
-      `/Library/LaunchDaemons/${name}.plist`,
-      `${os.homedir()}/Library/LaunchAgents/${name}.plist`
-    ];
-
-    for (const plistPath of plistPaths) {
-      if (fs.existsSync(plistPath)) {
-        const plistContent = fs.readFileSync(plistPath, 'utf8');
-
-        // Extract StandardErrorPath or StandardOutPath
-        const stderrMatch = plistContent.match(/<key>StandardErrorPath<\/key>\s*<string>([^<]+)<\/string>/);
-        const stdoutMatch = plistContent.match(/<key>StandardOutPath<\/key>\s*<string>([^<]+)<\/string>/);
-
-        const logParts = [];
-        if (stderrMatch && fs.existsSync(stderrMatch[1])) {
-          logParts.push(`--- stderr ---\n${execSync(`tail -${lines} "${stderrMatch[1]}"`).toString()}`);
-        }
-        if (stdoutMatch && fs.existsSync(stdoutMatch[1])) {
-          logParts.push(`--- stdout ---\n${execSync(`tail -${lines} "${stdoutMatch[1]}"`).toString()}`);
-        }
-
-        if (logParts.length > 0) return logParts.join('\n');
-      }
-    }
-
-    return 'No logs found.';
-  } catch (error) {
-    return `Error retrieving logs: ${error.message}`;
-  }
-};
-
-/**
- * Inspect service configuration on macOS
- * @param {string} name - Service name
- * @param {boolean} system - Whether the service is system-wide
- * @returns {Promise<Object>} - Service configuration
- */
+/** The plist of the service, where it is, and whether launchd has it loaded. */
 export const inspectServiceConfig = async (name, system = true) => {
-  try {
-    // Define plist path based on system parameter
-    const plistPath = system
-      ? `/Library/LaunchDaemons/${name}.plist`
-      : `${os.homedir()}/Library/LaunchAgents/${name}.plist`;
-
-    // Check if the plist file exists
-    if (!fs.existsSync(plistPath)) {
-      // If the specified location doesn't exist, try the alternative location
-      const altPlistPath = system
-        ? `${os.homedir()}/Library/LaunchAgents/${name}.plist`
-        : `/Library/LaunchDaemons/${name}.plist`;
-
-      if (fs.existsSync(altPlistPath)) {
-        console.log(`Service configuration not found at ${plistPath}, but found at ${altPlistPath}`);
-        return readServiceConfig(name, altPlistPath);
-      }
-
-      // Also check in /Library/LaunchAgents for system-wide but non-root services
-      if (system && fs.existsSync(`/Library/LaunchAgents/${name}.plist`)) {
-        console.log(`Service configuration found in /Library/LaunchAgents/${name}.plist`);
-        return readServiceConfig(name, `/Library/LaunchAgents/${name}.plist`);
-      }
-
-      throw new Error(`Service configuration for "${name}" not found in standard locations.`);
-    }
-
-    return readServiceConfig(name, plistPath);
-  } catch (error) {
-    throw error;
-  }
-};
-
-/**
- * Helper function to read service configuration
- * @private
- * @param {string} name - Service name
- * @param {string} configPath - Path to the configuration file
- * @returns {Promise<Object>} - Service configuration
- */
-const readServiceConfig = (name, configPath) => {
-  try {
-    const configContent = fs.readFileSync(configPath, 'utf8');
-    const configType = configPath.includes('LaunchDaemons')
-      ? 'macOS LaunchDaemon (System)'
-      : 'macOS LaunchAgent (User)';
-
+  for (const level of [system, !system]) {
+    const file = where(name, level).plist;
+    if (!fs.existsSync(file)) continue;
+    const loaded = await describe(name, level);
     return {
       name,
       platform: 'darwin',
-      configType,
-      configPath,
-      configContent,
+      configType: level ? 'macOS LaunchDaemon (System)' : 'macOS LaunchAgent (User)',
+      configPath: file,
+      configContent: fs.readFileSync(file, 'utf8'),
+      serviceLevel: level ? 'system' : 'user',
+      loaded: Boolean(loaded),
       timestamp: new Date().toISOString()
     };
-  } catch (error) {
-    throw new Error(`Error reading service configuration: ${error.message}`);
   }
+  fail(ErrorCode.NOT_FOUND, `Service configuration for "${name}" not found in standard locations.`);
+};
+
+const ensureDirectory = (dir, owner) => {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o755 });
+  if (owner) fs.chownSync(dir, owner.uid, owner.gid);
+};
+
+const accountOf = async (user) => {
+  const uid = await run('/usr/bin/id', ['-u', user]);
+  const gid = await run('/usr/bin/id', ['-g', user]);
+  if (uid.code !== 0 || gid.code !== 0) fail(ErrorCode.INVALID, `The user '${user}' is not an account of this Mac.`);
+  return { uid: Number(uid.stdout.trim()), gid: Number(gid.stdout.trim()) };
+};
+
+const writeAtomically = (file, content) => {
+  const temporary = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(temporary, content, { mode: 0o644 });
+  fs.renameSync(temporary, file);
+};
+
+const bootstrap = async (name, system) => {
+  const { domain, plist } = where(name, system);
+  const result = await run(LAUNCHCTL, ['bootstrap', domain, plist]);
+  if (result.code !== 0 && !(await describe(name, system))) failedCommand(`Loading the service '${name}'`, result);
+};
+
+const waitFor = async (name, system, done, ms = 3000) => {
+  const until = Date.now() + ms;
+  let status = await getServiceStatus(name, system);
+  while (!done(status) && Date.now() < until) {
+    await sleep(100);
+    status = await getServiceStatus(name, system);
+  }
+  return status;
 };
 
 /**
- * Register or unregister a macOS service
- * @param {boolean} register - Whether to register (true) or unregister (false) the service
- * @param {Object} options - Service options
- * @returns {Promise<string>} - Command output
+ * Registers (writes the plist and loads it) or unregisters (unloads it and removes the plist) a
+ * service.
  */
-export const manageService = async (register, { name, description, command, env = {}, wdir, user, system = true, autoStart = true, restartOnFailure = true }) => {
-  // Define plist path based on system
-  const plistPath = system
-    ? `/Library/LaunchDaemons/${name}.plist`
-    : `${os.homedir()}/Library/LaunchAgents/${name}.plist`;
+export const manageService = async (register, config) => {
+  const { name, system } = config;
+  const place = where(name, system);
+  mayChange(name, system, register ? 'register' : 'unregister');
 
-  return new Promise((resolve, reject) => {
-    if (register) {
-      if (!checkFileExists(plistPath, false, "register")) {
-        return reject(new Error(`${plistPath} already exists`));
+  if (register) {
+    const loaded = await describe(name, system);
+    if (fs.existsSync(place.plist) || loaded) {
+      if (!config.replace) {
+        fail(ErrorCode.EXISTS, `The service '${name}' is already registered (${fs.existsSync(place.plist) ? place.plist : `loaded in ${place.domain}`}). Unregister it first, or register with replace: true.`);
       }
-
-      // Escape special characters in command arguments
-      const escapedCommandArgs = command.map(arg => arg.replace(/(["\s'$`\\])/g, '\\$1'));
-
-      const plistContent = `
-      <?xml version="1.0" encoding="UTF-8"?>
-      <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-      <plist version="1.0">
-        <dict>
-          <key>Label</key>
-          <string>${name}</string>
-          <key>ProgramArguments</key>
-          <array>
-            ${escapedCommandArgs.map(arg => `<string>${arg}</string>`).join('\n')}
-          </array>
-          <key>RunAtLoad</key>
-          <${autoStart ? 'true' : 'false'}/>
-          <key>KeepAlive</key>
-          <${restartOnFailure ? 'true' : 'false'}/>
-          ${wdir ? `<key>WorkingDirectory</key><string>${path.resolve(wdir)}</string>` : ''}
-          ${user ? `<key>UserName</key><string>${user}</string>` : ''}
-          ${Object.keys(env).length ? `<key>EnvironmentVariables</key><dict>${Object.entries(env).map(([k, v]) => `<key>${k}</key><string>${v}</string>`).join('\n')}</dict>` : ''}
-        </dict>
-      </plist>`;
-
-      try {
-        // Ensure the LaunchAgents directory exists for user-level services
-        if (!system) {
-          const userLaunchAgentsDir = `${os.homedir()}/Library/LaunchAgents`;
-          if (!fs.existsSync(userLaunchAgentsDir)) {
-            try {
-              fs.mkdirSync(userLaunchAgentsDir, { recursive: true });
-              console.log(`Created directory: ${userLaunchAgentsDir}`);
-            } catch (dirError) {
-              console.error(`Error creating LaunchAgents directory: ${dirError.message}`);
-              reject(new Error(`Failed to create LaunchAgents directory: ${dirError.message}`));
-              return;
-            }
-          }
-        }
-
-        try {
-          fs.writeFileSync(plistPath, plistContent);
-        } catch (writeError) {
-          if (writeError.code === 'EACCES') {
-            console.error(`Permission denied when writing to ${plistPath}`);
-            if (system) {
-              reject(new Error(`Permission denied. System-level services require root privileges. Try running with sudo.`));
-            } else {
-              reject(new Error(`Permission denied when writing to ${plistPath}. Check your user permissions.`));
-            }
-            return;
-          }
-          throw writeError;
-        }
-
-        // Check if we need sudo for system-level services
-        const needsSudo = plistPath.startsWith('/Library/');
-
-        // Determine the domain based on system
-        const domain = system ? 'system' : `gui/${os.userInfo().uid}`;
-
-        // Try modern approach first (macOS 11+)
-        const bootstrapCmd = `${needsSudo ? 'sudo ' : ''}launchctl bootstrap ${domain} ${plistPath}`;
-
-        exec(bootstrapCmd, (bootstrapErr, bootstrapStdout, bootstrapStderr) => {
-          if (bootstrapErr) {
-            console.log(`Modern launchctl bootstrap failed, trying legacy load...`);
-
-            // Fall back to legacy approach
-            const loadCmd = `${needsSudo ? 'sudo ' : ''}launchctl load -w ${plistPath}`;
-
-            exec(loadCmd, (err, stdout, stderr) => {
-              if (err) {
-                console.error(`macOS service error: ${stderr}`);
-                if (stderr.includes('Permission denied')) {
-                  if (system) {
-                    console.error('This operation requires root privileges. Try running with sudo.');
-                  } else {
-                    console.error(`Permission denied when loading ${plistPath}. Check your user permissions.`);
-                  }
-                }
-                reject(err);
-              } else {
-                console.log(`Service "${name}" registered successfully on macOS (legacy method).`);
-                resolve(stdout);
-              }
-            });
-          } else {
-            console.log(`Service "${name}" registered successfully on macOS.`);
-            resolve(bootstrapStdout);
-          }
-        });
-      } catch (error) {
-        console.error(`Error registering service: ${error.message}`);
-        reject(error);
-      }
-    } else {
-      if (!checkFileExists(plistPath, true, "unregister")) {
-        return reject(new Error(`${plistPath} does not exist`));
-      }
-
-      // Check if we need sudo for system-level services
-      const needsSudo = plistPath.startsWith('/Library/');
-
-      // Determine the domain based on system
-      const domain = system ? 'system' : `gui/${os.userInfo().uid}`;
-
-      // Try modern approach first (macOS 11+)
-      const bootoutCmd = `${needsSudo ? 'sudo ' : ''}launchctl bootout ${domain} ${plistPath}`;
-
-      exec(bootoutCmd, (bootoutErr, bootoutStdout) => {
-        if (bootoutErr) {
-          console.log(`Modern launchctl bootout failed, trying legacy unload...`);
-
-          // Fall back to legacy approach
-          const unloadCmd = `${needsSudo ? 'sudo ' : ''}launchctl unload -w ${plistPath}`;
-
-          exec(unloadCmd, (unloadErr, unloadStdout, unloadStderr) => {
-            if (unloadErr) {
-              console.error(`macOS service unload error: ${unloadStderr}`);
-              if (unloadStderr.includes('Permission denied')) {
-                if (system) {
-                  console.error('This operation requires root privileges. Try running with sudo.');
-                } else {
-                  console.error(`Permission denied when unloading ${plistPath}. Check your user permissions.`);
-                }
-              }
-              reject(unloadErr);
-              return;
-            }
-
-            // Now try to remove the plist file
-            const rmCmd = `${needsSudo ? 'sudo ' : ''}rm ${plistPath}`;
-            exec(rmCmd, (rmErr, rmStdout, rmStderr) => {
-              if (rmErr) {
-                console.error(`Error removing plist file: ${rmStderr}`);
-                if (rmStderr.includes('Permission denied')) {
-                  if (system) {
-                    console.error('Removing the plist file requires root privileges. Try running with sudo.');
-                  } else {
-                    console.error(`Permission denied when removing ${plistPath}. Check your user permissions.`);
-                  }
-                }
-                // Don't reject here, as the service was unloaded successfully
-                console.log(`Service "${name}" unloaded successfully, but the plist file could not be removed.`);
-                resolve(unloadStdout);
-              } else {
-                console.log(`Service "${name}" unregistered successfully on macOS (legacy method).`);
-                resolve(rmStdout);
-              }
-            });
-          });
-        } else {
-          // Now try to remove the plist file
-          const rmCmd = `${needsSudo ? 'sudo ' : ''}rm ${plistPath}`;
-          exec(rmCmd, (rmErr, rmStdout, rmStderr) => {
-            if (rmErr) {
-              console.error(`Error removing plist file: ${rmStderr}`);
-              if (rmStderr.includes('Permission denied')) {
-                if (system) {
-                  console.error('Removing the plist file requires root privileges. Try running with sudo.');
-                } else {
-                  console.error(`Permission denied when removing ${plistPath}. Check your user permissions.`);
-                }
-              }
-              // Don't reject here, as the service was unloaded successfully
-              console.log(`Service "${name}" unloaded successfully, but the plist file could not be removed.`);
-              resolve(bootoutStdout);
-            } else {
-              console.log(`Service "${name}" unregistered successfully on macOS.`);
-              resolve(rmStdout);
-            }
-          });
-        }
-      });
-    }
-  });
-};
-
-/**
- * Start or stop a macOS service
- * @param {boolean} start - Whether to start (true) or stop (false) the service
- * @param {string} name - Service name
- * @param {boolean} system - Whether the service is system-wide
- * @returns {Promise<string>} - Command output
- */
-export const startStopService = async (start, name, system = true) => {
-  // Define plist path based on system
-  const plistPath = system
-    ? `/Library/LaunchDaemons/${name}.plist`
-    : `${os.homedir()}/Library/LaunchAgents/${name}.plist`;
-
-  return new Promise((resolve, reject) => {
-    if (!checkFileExists(plistPath, true, start ? "start" : "stop")) {
-      return reject(new Error(`${plistPath} does not exist`));
+      await manageService(false, { name, system });
     }
 
-    // Check if we need sudo for system-level services
-    const needsSudo = plistPath.startsWith('/Library/');
+    const owner = system && config.user ? await accountOf(config.user) : null;
+    ensureDirectory(path.dirname(place.plist));
+    ensureDirectory(place.logs, owner);
+    const stdoutPath = path.join(place.logs, 'stdout.log');
+    const stderrPath = path.join(place.logs, 'stderr.log');
 
-    // Determine the domain based on system
-    let domain;
-    if (system) {
-      domain = 'system';
-    } else {
-      // For user-level services, use the current user's UID
-      domain = `gui/${os.userInfo().uid}`;
+    writeAtomically(place.plist, renderPlist({
+      label: name,
+      description: config.description,
+      programArguments: config.command,
+      runAtLoad: config.autoStart,
+      restart: config.restart,
+      stdoutPath,
+      stderrPath,
+      workingDirectory: config.wdir,
+      userName: system ? config.user : undefined,
+      environment: config.env
+    }));
+
+    const lint = await run(PLUTIL, ['-lint', place.plist]);
+    if (lint.code !== 0) {
+      fs.rmSync(place.plist, { force: true });
+      failedCommand(`Checking the plist of '${name}'`, lint);
     }
 
-    let cmd;
-    if (start) {
-      // First try to start the service using the label (modern approach)
-      cmd = `${needsSudo ? 'sudo ' : ''}launchctl start ${name}`;
-
-      exec(cmd, (err, stdout) => {
-        if (err) {
-          // If start fails, try loading the plist file
-          console.log(`launchctl start failed, trying to load the plist...`);
-
-          // Modern approach (macOS 11+): Use bootstrap to load the service
-          let loadCmd;
-          if (needsSudo) {
-            loadCmd = `${needsSudo ? 'sudo ' : ''}launchctl bootstrap ${domain} ${plistPath}`;
-          } else {
-            loadCmd = `launchctl bootstrap ${domain} ${plistPath}`;
-          }
-
-          exec(loadCmd, (loadErr, loadStdout) => {
-            if (loadErr) {
-              // If bootstrap fails, try the legacy approach with load
-              console.log(`Modern launchctl bootstrap failed, trying legacy load...`);
-
-              const legacyCmd = `${needsSudo ? 'sudo ' : ''}launchctl load -w ${plistPath}`;
-
-              exec(legacyCmd, (legacyErr, legacyStdout, legacyStderr) => {
-                if (legacyErr) {
-                  console.error(`macOS start error: ${legacyStderr}`);
-                  if (legacyStderr.includes('Permission denied')) {
-                    console.error('This operation requires root privileges. Try running with sudo.');
-                  }
-                  reject(legacyErr);
-                } else {
-                  console.log(`Service "${name}" started successfully on macOS (legacy method).`);
-                  resolve(legacyStdout);
-                }
-              });
-            } else {
-              console.log(`Service "${name}" started successfully on macOS.`);
-              resolve(loadStdout);
-            }
-          });
-        } else {
-          console.log(`Service "${name}" started successfully on macOS.`);
-          resolve(stdout);
-        }
-      });
-    } else {
-      // First try to stop the service using the label
-      cmd = `${needsSudo ? 'sudo ' : ''}launchctl stop ${name}`;
-
-      exec(cmd, (err, stdout) => {
-        if (err) {
-          // If stop fails, try unloading the plist file
-          console.log(`launchctl stop failed, trying to unload the plist...`);
-
-          // Modern approach (macOS 11+): Use bootout to unload the service
-          let unloadCmd;
-          if (needsSudo) {
-            unloadCmd = `${needsSudo ? 'sudo ' : ''}launchctl bootout ${domain} ${plistPath}`;
-          } else {
-            unloadCmd = `launchctl bootout ${domain} ${plistPath}`;
-          }
-
-          exec(unloadCmd, (unloadErr, unloadStdout) => {
-            if (unloadErr) {
-              // If bootout fails, try the legacy approach with unload
-              console.log(`Modern launchctl bootout failed, trying legacy unload...`);
-
-              const legacyCmd = `${needsSudo ? 'sudo ' : ''}launchctl unload -w ${plistPath}`;
-
-              exec(legacyCmd, (legacyErr, legacyStdout, legacyStderr) => {
-                if (legacyErr) {
-                  console.error(`macOS stop error: ${legacyStderr}`);
-                  if (legacyStderr.includes('Permission denied')) {
-                    console.error('This operation requires root privileges. Try running with sudo.');
-                  }
-                  reject(legacyErr);
-                } else {
-                  console.log(`Service "${name}" stopped successfully on macOS (legacy method).`);
-                  resolve(legacyStdout);
-                }
-              });
-            } else {
-              console.log(`Service "${name}" stopped successfully on macOS.`);
-              resolve(unloadStdout);
-            }
-          });
-        } else {
-          console.log(`Service "${name}" stopped successfully on macOS.`);
-          resolve(stdout);
-        }
-      });
-    }
-  });
-};
-
-/**
- * Enable a macOS service
- * @param {string} name - Service name
- * @param {boolean} system - Whether the service is system-wide
- * @returns {Promise<string>} - Command output
- */
-export const enableService = async (name, system = true) => {
-  // Define plist path based on system
-  const plistPath = system
-    ? `/Library/LaunchDaemons/${name}.plist`
-    : `${os.homedir()}/Library/LaunchAgents/${name}.plist`;
-
-  return new Promise((resolve, reject) => {
-    if (!checkFileExists(plistPath, true, "enable")) {
-      return reject(new Error(`${plistPath} does not exist`));
-    }
-
-    // Check if we need sudo for system-level services
-    const needsSudo = plistPath.startsWith('/Library/');
-
-    // Determine the domain based on system
-    let domain;
-    if (system) {
-      domain = 'system';
-    } else {
-      // For user-level services, use the current user's UID
-      domain = `gui/${os.userInfo().uid}`;
-    }
-
-    // Modern approach (macOS 11+): Use enable to enable the service
-    const enableCmd = `${needsSudo ? 'sudo ' : ''}launchctl enable ${domain}/${name}`;
-
-    exec(enableCmd, (err, stdout) => {
-      if (err) {
-        // If enable fails, try the legacy approach with load -w
-        console.log(`Modern launchctl enable failed, trying legacy load -w...`);
-
-        const legacyCmd = `${needsSudo ? 'sudo ' : ''}launchctl load -w ${plistPath}`;
-
-        exec(legacyCmd, (legacyErr, legacyStdout, legacyStderr) => {
-          if (legacyErr) {
-            console.error(`macOS service enable error: ${legacyStderr}`);
-            if (legacyStderr.includes('Permission denied')) {
-              console.error('This operation requires root privileges. Try running with sudo.');
-            }
-            reject(legacyErr);
-          } else {
-            console.log(`Service "${name}" enabled successfully on macOS (legacy method).`);
-            resolve(legacyStdout);
-          }
-        });
+    try {
+      if (config.autoStart) {
+        await enable(name, system);
+        await bootstrap(name, system);
       } else {
-        console.log(`Service "${name}" enabled successfully on macOS.`);
-        resolve(stdout);
+        // Not loaded, and disabled so the next login or boot does not load it either.
+        await run(LAUNCHCTL, ['disable', target(name, system)]);
       }
-    });
-  });
+    } catch (error) {
+      fs.rmSync(place.plist, { force: true });
+      throw error;
+    }
+
+    const status = config.autoStart
+      ? await waitFor(name, system, (s) => s !== ServiceStatus.STOPPED && s !== ServiceStatus.UNKNOWN, 2000)
+      : ServiceStatus.STOPPED;
+    return {
+      name,
+      platform: 'darwin',
+      system,
+      registered: true,
+      status,
+      configPath: place.plist,
+      logs: { stdout: stdoutPath, stderr: stderrPath }
+    };
+  }
+
+  const exists = fs.existsSync(place.plist);
+  if (!exists && !(await describe(name, system))) {
+    fail(ErrorCode.NOT_FOUND, `The service '${name}' is not registered (${place.plist} does not exist).`);
+  }
+  if (await describe(name, system)) {
+    const result = await run(LAUNCHCTL, ['bootout', target(name, system)]);
+    if (result.code !== 0 && (await describe(name, system))) failedCommand(`Unloading the service '${name}'`, result);
+  }
+  fs.rmSync(place.plist, { force: true });
+  return {
+    name,
+    platform: 'darwin',
+    system,
+    unregistered: true,
+    configPath: place.plist,
+    // What the service wrote is kept: it is the user's.
+    logs: fs.existsSync(place.logs) ? place.logs : null
+  };
+};
+
+/** Starts (loads and runs) or stops (unloads) a registered service. */
+export const startStopService = async (start, name, system = true) => {
+  const place = where(name, system);
+  mayChange(name, system, start ? 'start' : 'stop');
+  if (!fs.existsSync(place.plist)) {
+    fail(ErrorCode.NOT_FOUND, `The service '${name}' is not registered (${place.plist} does not exist).`);
+  }
+
+  if (start) {
+    await enable(name, system);
+    if (!(await describe(name, system))) await bootstrap(name, system);
+    if ((await describe(name, system))?.state !== 'running') {
+      const result = await run(LAUNCHCTL, ['kickstart', target(name, system)]);
+      if (result.code !== 0) failedCommand(`Starting the service '${name}'`, result);
+    }
+    const status = await waitFor(name, system, (s) => s === ServiceStatus.RUNNING || s === ServiceStatus.FAILED);
+    return { name, platform: 'darwin', system, status };
+  }
+
+  if (await describe(name, system)) {
+    const result = await run(LAUNCHCTL, ['bootout', target(name, system)]);
+    if (result.code !== 0 && (await describe(name, system))) failedCommand(`Stopping the service '${name}'`, result);
+  }
+  const plist = await readPlist(place.plist);
+  if (plist && plist.RunAtLoad !== true) await run(LAUNCHCTL, ['disable', target(name, system)]);
+  return { name, platform: 'darwin', system, status: await getServiceStatus(name, system) };
+};
+
+/** Lets launchd load the service at boot (a daemon) or at login (an agent). */
+export const enableService = async (name, system = true) => {
+  const place = where(name, system);
+  mayChange(name, system, 'enable');
+  if (!fs.existsSync(place.plist)) {
+    fail(ErrorCode.NOT_FOUND, `The service '${name}' is not registered (${place.plist} does not exist).`);
+  }
+  const result = await run(LAUNCHCTL, ['enable', target(name, system)]);
+  if (result.code !== 0) failedCommand(`Enabling the service '${name}'`, result);
+  return { name, platform: 'darwin', system, enabled: true };
 };

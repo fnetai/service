@@ -1,13 +1,32 @@
 /**
- * Linux-specific service management implementation
+ * Linux: systemd.
+ *
+ * A system service is a unit in /etc/systemd/system, run by the system manager (root). A service
+ * of a user is a unit in ~/.config/systemd/user, run by that user's manager (systemctl --user).
+ * A user's manager runs while the user is logged in, or always when lingering is on
+ * (loginctl enable-linger), which is what a service of a user that starts at boot needs.
+ *
+ * How the actions map:
+ *   register    write the unit, daemon-reload; autoStart: enable --now
+ *   start/stop  systemctl start / stop
+ *   enable      systemctl enable
+ *   status      systemctl show: LoadState, ActiveState, SubState, MainPID, ExecMainStatus
+ *   logs        journalctl -u (--user for a service of a user)
+ *
+ * systemctl is called with --no-ask-password, so a call without root fails at once instead of
+ * waiting for a password nobody types.
+ *
+ * queries: how does @fnet/service run a service on Linux · systemd user service · linger · where
+ * is the unit file of a service
  */
 
-import { exec, execSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { ErrorCode, fail, failedCommand } from './core/errors.js';
+import { run, isRoot, sleep } from './core/run.js';
+import { renderUnit } from './linux/unit.js';
 
-// Service status constants
 export const ServiceStatus = {
   RUNNING: 'running',
   STOPPED: 'stopped',
@@ -15,432 +34,249 @@ export const ServiceStatus = {
   UNKNOWN: 'unknown'
 };
 
-/**
- * Helper function to check file existence and log warnings
- * @param {string} filePath - Path to check
- * @param {boolean} shouldExist - Whether the file should exist
- * @param {string} action - Action being performed
- * @returns {boolean} - Whether the check passed
- */
-const checkFileExists = (filePath, shouldExist, action) => {
-  const fileExists = fs.existsSync(filePath);
-  if (shouldExist && !fileExists) {
-    console.error(`Error: ${filePath} not found for action "${action}".`);
-    return false;
-  } else if (!shouldExist && fileExists) {
-    console.error(`Warning: ${filePath} already exists for action "${action}".`);
-    return false;
-  }
-  return true;
-};
+const userUnits = () => path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'systemd/user');
+
+const unitPath = (name, system) =>
+  system ? `/etc/systemd/system/${name}.service` : path.join(userUnits(), `${name}.service`);
 
 /**
- * Get service status on Linux
- * @param {string} name - Service name
- * @param {boolean} system - Whether the service is system-wide
- * @returns {Promise<string>} - Service status
+ * The user's manager is found through XDG_RUNTIME_DIR, which a session over SSH or a job may not
+ * have; it is /run/user/<uid> when the manager runs.
  */
-export const getServiceStatus = async (name, system = true) => {
-  try {
-    try {
-      // For user-level services, use --user flag
-      const userFlag = !system ? ' --user' : '';
-      const linuxStatus = execSync(`systemctl${userFlag} is-active "${name}"`).toString().trim();
-      switch (linuxStatus) {
-        case 'active': return ServiceStatus.RUNNING;
-        case 'failed': return ServiceStatus.FAILED;
-        default: return ServiceStatus.STOPPED;
-      }
-    } catch (linuxError) {
-      // D-Bus connection issues for user-level services
-      if (linuxError.message && (linuxError.message.includes('DBUS_SESSION_BUS_ADDRESS') ||
-          linuxError.message.includes('Failed to connect to bus'))) {
-        console.error('Cannot check user-level service status: D-Bus session bus not available.');
-        return ServiceStatus.UNKNOWN;
-      }
-      // If service doesn't exist, systemctl will exit with non-zero code
-      if (linuxError.status !== 0) {
-        return ServiceStatus.UNKNOWN;
-      }
-      throw linuxError;
-    }
-  } catch (error) {
-    console.error(`Error getting Linux service status: ${error.message}`);
-    return ServiceStatus.UNKNOWN;
+const userEnv = () => {
+  if (process.env.XDG_RUNTIME_DIR) return undefined;
+  const dir = `/run/user/${os.userInfo().uid}`;
+  return fs.existsSync(dir) ? { XDG_RUNTIME_DIR: dir } : undefined;
+};
+
+const systemctl = (system, args) =>
+  run('systemctl', [...(system ? ['--no-ask-password'] : ['--user']), ...args], system ? {} : { env: userEnv() });
+
+const noUserManager = (result) =>
+  /Failed to connect to (user scope )?bus|DBUS_SESSION_BUS_ADDRESS|XDG_RUNTIME_DIR/.test(result.stderr);
+
+const checkManager = (name, result) => {
+  if (noUserManager(result)) {
+    fail(
+      ErrorCode.FAILED,
+      `The systemd manager of this user cannot be reached (no session bus), so the service '${name}' of the user cannot be managed from here. Log in to a session of the user, or turn lingering on (sudo loginctl enable-linger ${os.userInfo().username}), or use system: true.`,
+      { command: [result.file, ...result.args], exitCode: result.code, stderr: result.stderr }
+    );
   }
 };
 
-/**
- * Check service health on Linux
- * @param {string} name - Service name
- * @param {boolean} system - Whether the service is system-wide
- * @returns {Promise<Object>} - Health information
- */
+const mayChange = (name, system, action) => {
+  if (system && !isRoot()) {
+    fail(
+      ErrorCode.NEEDS_ROOT,
+      `The service '${name}' is a system service, and ${action} needs root. Run it as root (sudo), or use system: false for a service of this user.`
+    );
+  }
+  if (!system && isRoot()) {
+    fail(
+      ErrorCode.INVALID,
+      `The service '${name}' is a service of a user (system: false), and this process runs as root: it would belong to root. Run it as the user, without sudo.`
+    );
+  }
+};
+
+/** What systemd says of the unit. */
+const describe = async (name, system) => {
+  const result = await systemctl(system, [
+    'show', `${name}.service`, '--property=LoadState,ActiveState,SubState,MainPID,ExecMainStatus,Result'
+  ]);
+  if (result.code !== 0) {
+    checkManager(name, result);
+    return null;
+  }
+  const fields = Object.fromEntries(
+    result.stdout.split('\n').filter(Boolean).map((line) => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)])
+  );
+  return {
+    load: fields.LoadState,
+    active: fields.ActiveState,
+    sub: fields.SubState,
+    pid: Number(fields.MainPID) > 0 ? Number(fields.MainPID) : null,
+    lastExitCode: fields.ExecMainStatus !== undefined && fields.ExecMainStatus !== '' ? Number(fields.ExecMainStatus) : null,
+    result: fields.Result
+  };
+};
+
+const statusOf = (unit) => {
+  if (!unit || unit.load === 'not-found' || unit.load === undefined) return ServiceStatus.UNKNOWN;
+  if (unit.active === 'failed') return ServiceStatus.FAILED;
+  // Waiting to be started again after it ended with a failure.
+  if (unit.active === 'activating' && unit.sub === 'auto-restart') return ServiceStatus.FAILED;
+  if (unit.active === 'active' || unit.active === 'activating' || unit.active === 'reloading') return ServiceStatus.RUNNING;
+  return ServiceStatus.STOPPED;
+};
+
+/** Gives the status of a service: running, stopped, failed, or unknown when it is not there. */
+export const getServiceStatus = async (name, system = true) => statusOf(await describe(name, system));
+
+/** The last lines the service wrote to the journal. */
+export const getServiceLogs = async (name, lines = 50, system = true) => {
+  const args = [...(system ? [] : ['--user']), '-u', `${name}.service`, '--no-pager', '-o', 'short-iso', '-n', String(lines)];
+  const result = await run('journalctl', args, system ? {} : { env: userEnv() });
+  const text = result.stdout.trim();
+  if (result.code !== 0 && !text) return `No logs found (journalctl: ${result.stderr.trim() || `exit ${result.code}`}).`;
+  return text && !/^-- No entries --$/.test(text) ? text : 'No logs found.';
+};
+
+/** Health: the status, with the pid and the last exit code, and the logs when it is not running. */
 export const checkServiceHealth = async (name, system = true) => {
-  try {
-    const status = await getServiceStatus(name, system);
-    if (status === ServiceStatus.FAILED) {
-      // Get service logs for diagnostics
-      // For user-level services, use --user flag
-      const userFlag = !system ? ' --user' : '';
-      const logs = execSync(`journalctl${userFlag} -u "${name}" --no-pager -n 50`).toString();
-
-      return {
-        healthy: false,
-        status,
-        logs,
-        timestamp: new Date().toISOString()
-      };
-    }
-
-    return {
-      healthy: status === ServiceStatus.RUNNING,
-      status,
-      timestamp: new Date().toISOString()
-    };
-  } catch (error) {
-    return {
-      healthy: false,
-      status: ServiceStatus.UNKNOWN,
-      error: error.message,
-      timestamp: new Date().toISOString()
-    };
-  }
+  const unit = await describe(name, system);
+  const status = statusOf(unit);
+  const result = {
+    healthy: status === ServiceStatus.RUNNING,
+    status,
+    pid: unit?.pid ?? null,
+    lastExitCode: unit?.lastExitCode ?? null,
+    timestamp: new Date().toISOString()
+  };
+  if (!result.healthy && status !== ServiceStatus.UNKNOWN) result.logs = await getServiceLogs(name, 20, system);
+  return result;
 };
 
-/**
- * Get service logs on Linux
- * @param {string} name - Service name
- * @param {number} lines - Number of log lines to return
- * @returns {Promise<string>} - Service logs
- */
-export const getServiceLogs = async (name, lines = 50) => {
-  try {
-    const userFlag = !name.startsWith('/etc/') ? ' --user' : '';
-    const logs = execSync(`journalctl${userFlag} -u "${name}" --no-pager -n ${lines} 2>/dev/null`).toString().trim();
-    return logs || 'No logs found.';
-  } catch (error) {
-    return `Error retrieving logs: ${error.message}`;
-  }
-};
-
-/**
- * Inspect service configuration on Linux
- * @param {string} name - Service name
- * @param {boolean} system - Whether the service is system-wide
- * @returns {Promise<Object>} - Service configuration
- */
+/** The unit file of the service and where it is. */
 export const inspectServiceConfig = async (name, system = true) => {
-  try {
-    // Determine service path based on system parameter
-    let configPath;
-    if (system) {
-      configPath = `/etc/systemd/system/${name}.service`;
+  for (const level of [system, !system]) {
+    const file = unitPath(name, level);
+    if (!fs.existsSync(file)) continue;
+    return {
+      name,
+      platform: 'linux',
+      configType: 'Linux Systemd Service',
+      configPath: file,
+      configContent: fs.readFileSync(file, 'utf8'),
+      serviceLevel: level ? 'system' : 'user',
+      timestamp: new Date().toISOString()
+    };
+  }
+  fail(ErrorCode.NOT_FOUND, `Service configuration for "${name}" not found in standard locations.`);
+};
+
+const writeAtomically = (file, content) => {
+  const temporary = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(temporary, content, { mode: 0o644 });
+  fs.renameSync(temporary, file);
+};
+
+const reload = async (name, system) => {
+  const result = await systemctl(system, ['daemon-reload']);
+  if (result.code !== 0) {
+    checkManager(name, result);
+    failedCommand('Reloading systemd', result);
+  }
+};
+
+const waitFor = async (name, system, done, ms = 3000) => {
+  const until = Date.now() + ms;
+  let status = await getServiceStatus(name, system);
+  while (!done(status) && Date.now() < until) {
+    await sleep(100);
+    status = await getServiceStatus(name, system);
+  }
+  return status;
+};
+
+/** Registers (writes the unit, enables it) or unregisters (stops, disables, removes it) a service. */
+export const manageService = async (register, config) => {
+  const { name, system } = config;
+  const file = unitPath(name, system);
+  mayChange(name, system, register ? 'register' : 'unregister');
+
+  if (register) {
+    if (fs.existsSync(file)) {
+      if (!config.replace) {
+        fail(ErrorCode.EXISTS, `The service '${name}' is already registered (${file}). Unregister it first, or register with replace: true.`);
+      }
+      await manageService(false, { name, system });
     } else {
-      configPath = `${os.homedir()}/.config/systemd/user/${name}.service`;
-    }
-
-    // If not found in expected location, check the other location as fallback
-    if (!fs.existsSync(configPath)) {
-      const fallbackPath = system
-        ? `${os.homedir()}/.config/systemd/user/${name}.service`
-        : `/etc/systemd/system/${name}.service`;
-
-      if (fs.existsSync(fallbackPath)) {
-        configPath = fallbackPath;
-        console.warn(`Service found in ${system ? 'user' : 'system'} location instead of expected ${system ? 'system' : 'user'} location.`);
-      } else {
-        throw new Error(`Service configuration for "${name}" not found in standard locations.`);
+      // A unit of that name elsewhere (a package's, in /usr/lib/systemd) is not ours to shadow.
+      const unit = await describe(name, system);
+      if (unit && unit.load && unit.load !== 'not-found') {
+        fail(ErrorCode.EXISTS, `systemd already has a unit named '${name}.service', not registered by this node. Choose another name.`);
       }
     }
+
+    if (system && config.user) {
+      const account = await run('id', ['-u', config.user]);
+      if (account.code !== 0) fail(ErrorCode.INVALID, `The user '${config.user}' is not an account of this system.`);
+    }
+
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    writeAtomically(file, renderUnit({
+      description: config.description,
+      command: config.command,
+      restart: config.restart,
+      system,
+      user: config.user,
+      workingDirectory: config.wdir,
+      environment: config.env
+    }));
 
     try {
-      const configContent = fs.readFileSync(configPath, 'utf8');
-      return {
-        name,
-        platform: 'linux',
-        configType: 'Linux Systemd Service',
-        configPath,
-        configContent,
-        serviceLevel: configPath.startsWith('/etc/') ? 'system' : 'user',
-        timestamp: new Date().toISOString()
-      };
+      await reload(name, system);
+      // systemd reads the unit at the reload; one it cannot use is loaded as bad-setting or error.
+      const loaded = await describe(name, system);
+      if (loaded && loaded.load !== 'loaded') {
+        fail(ErrorCode.FAILED, `systemd did not accept the unit of '${name}' (LoadState=${loaded.load}). See: journalctl -b | grep '${name}.service'`);
+      }
+      if (config.autoStart) {
+        const result = await systemctl(system, ['enable', '--now', `${name}.service`]);
+        if (result.code !== 0) failedCommand(`Enabling and starting the service '${name}'`, result);
+      }
     } catch (error) {
-      throw new Error(`Error reading service configuration: ${error.message}`);
+      fs.rmSync(file, { force: true });
+      await systemctl(system, ['daemon-reload']);
+      throw error;
     }
-  } catch (error) {
-    throw error;
-  }
-};
 
-/**
- * Register or unregister a Linux service
- * @param {boolean} register - Whether to register (true) or unregister (false) the service
- * @param {Object} options - Service options
- * @returns {Promise<string>} - Command output
- */
-export const manageService = async (register, { name, description, command, env = {}, wdir, user, system = true, autoStart = true, restartOnFailure = true }) => {
-  // Format environment variables for service files
-  const formattedEnv = Object.entries(env).map(([key, value]) => `${key}=${value}`).join(' ');
-
-  // Define service path based on system
-  let servicePath;
-  if (system) {
-    servicePath = `/etc/systemd/system/${name}.service`;
-  } else {
-    // For Linux, use user-level systemd directory
-    // Create the directory if it doesn't exist
-    const userSystemdDir = `${os.homedir()}/.config/systemd/user`;
-    if (!fs.existsSync(userSystemdDir)) {
-      fs.mkdirSync(userSystemdDir, { recursive: true });
-    }
-    servicePath = `${userSystemdDir}/${name}.service`;
+    const status = config.autoStart
+      ? await waitFor(name, system, (s) => s !== ServiceStatus.STOPPED && s !== ServiceStatus.UNKNOWN, 2000)
+      : ServiceStatus.STOPPED;
+    return { name, platform: 'linux', system, registered: true, status, configPath: file };
   }
 
-  return new Promise((resolve, reject) => {
-    if (register) {
-      // Check if file exists and warn, but allow overwrite
-      if (fs.existsSync(servicePath)) {
-        console.warn(`Warning: ${servicePath} already exists. Overwriting...`);
-      }
-
-      // Escape special characters in command arguments
-      const escapedCommand = command.map(arg => arg.replace(/(["\s'$`\\])/g, '\\$1')).join(' ');
-
-      // Build service file lines dynamically to avoid empty lines
-      const serviceLines = [
-        '[Unit]',
-        `Description=${description}`,
-        'After=network.target',
-        '',
-        '[Service]',
-        `ExecStart=${escapedCommand}`,
-        `Restart=${restartOnFailure ? 'always' : 'no'}`,
-      ];
-
-      // User directive is only relevant for system-level services
-      if (system) {
-        serviceLines.push(`User=${user || process.env.USER}`);
-      }
-
-      if (wdir) {
-        serviceLines.push(`WorkingDirectory=${path.resolve(wdir)}`);
-      }
-
-      if (formattedEnv) {
-        serviceLines.push(`Environment="${formattedEnv}"`);
-      }
-
-      serviceLines.push('');
-      serviceLines.push('[Install]');
-      // User-level services use default.target, system services use multi-user.target
-      serviceLines.push(`WantedBy=${system ? 'multi-user.target' : 'default.target'}`);
-
-      const serviceContent = serviceLines.join('\n');
-
-      try {
-        fs.writeFileSync(servicePath, serviceContent);
-
-        // Check if we need sudo for system-level services
-        const needsSudo = servicePath.startsWith('/etc/');
-
-        // For user-level services, use --user flag
-        const userFlag = !system ? ' --user' : '';
-
-        // For user-level services, first try to reload daemon
-        if (!system) {
-          try {
-            execSync('systemctl --user daemon-reload 2>&1');
-          } catch (reloadErr) {
-            // If daemon-reload fails due to D-Bus issues, provide helpful message
-            if (reloadErr.message.includes('DBUS_SESSION_BUS_ADDRESS') ||
-                reloadErr.message.includes('XDG_RUNTIME_DIR') ||
-                reloadErr.message.includes('Failed to connect to bus')) {
-              console.warn('Warning: Cannot connect to user systemd session (D-Bus not available).');
-              console.warn('This is common in SSH sessions without a login session.');
-              console.warn('');
-              console.warn('Service file created at:', servicePath);
-              console.warn('');
-              console.warn('To enable this service, you have two options:');
-              console.warn('');
-              console.warn('Option 1 - Enable lingering (recommended for services):');
-              console.warn('  sudo loginctl enable-linger $USER');
-              console.warn('  Then logout and login again, or run:');
-              console.warn('  export XDG_RUNTIME_DIR=/run/user/$(id -u)');
-              console.warn('  systemctl --user daemon-reload');
-              console.warn('  systemctl --user enable ' + name);
-              console.warn('  systemctl --user start ' + name);
-              console.warn('');
-              console.warn('Option 2 - Use system-level service instead:');
-              console.warn('  Register with system=true parameter');
-              console.warn('');
-
-              return resolve('Service file created, but manual activation required (see warnings above)');
-            }
-            // Other errors, continue to try enable
-          }
-        }
-
-        // Build the command based on autoStart parameter
-        let enableCmd = `${needsSudo ? 'sudo ' : ''}systemctl${userFlag} enable ${name}`;
-
-        // Only start the service if autoStart is true
-        if (autoStart) {
-          enableCmd += ` && ${needsSudo ? 'sudo ' : ''}systemctl${userFlag} start ${name}`;
-        }
-
-        exec(enableCmd, (err, stdout, stderr) => {
-          if (err) {
-            console.error(`Linux service error: ${stderr}`);
-
-            // Check for D-Bus connection issues
-            if (stderr.includes('DBUS_SESSION_BUS_ADDRESS') ||
-                stderr.includes('XDG_RUNTIME_DIR') ||
-                stderr.includes('Failed to connect to bus')) {
-              console.error('');
-              console.error('D-Bus session bus is not available. This is common in SSH sessions.');
-              console.error('Service file has been created at:', servicePath);
-              console.error('');
-              console.error('To fix this issue:');
-              console.error('1. Enable lingering: sudo loginctl enable-linger $USER');
-              console.error('2. Set environment: export XDG_RUNTIME_DIR=/run/user/$(id -u)');
-              console.error('3. Reload daemon: systemctl --user daemon-reload');
-              console.error('4. Enable service: systemctl --user enable ' + name);
-              if (autoStart) {
-                console.error('5. Start service: systemctl --user start ' + name);
-              }
-              console.error('');
-              console.error('Or use system-level service instead (requires sudo).');
-            } else if (stderr.includes('Permission denied') || stderr.includes('Interactive authentication required')) {
-              if (system) {
-                console.error('This operation requires root privileges. Try running with sudo.');
-              } else {
-                console.error('User-level service registration failed. Make sure systemd user services are enabled.');
-              }
-            }
-            reject(err);
-          } else {
-            console.log(`Service "${name}" registered successfully on Linux.`);
-            resolve(stdout);
-          }
-        });
-      } catch (error) {
-        reject(error);
-      }
-    } else {
-      if (!checkFileExists(servicePath, true, "unregister")) {
-        return reject(new Error(`${servicePath} does not exist`));
-      }
-
-      // Check if we need sudo for system-level services
-      const needsSudo = servicePath.startsWith('/etc/');
-
-      // For user-level services, use --user flag
-      const userFlag = !system ? ' --user' : '';
-      const prefix = needsSudo ? 'sudo ' : '';
-
-      // Stop service first (ignore errors if service is not running)
-      exec(`${prefix}systemctl${userFlag} stop ${name} 2>/dev/null; ${prefix}systemctl${userFlag} disable ${name}`, (err, stdout, stderr) => {
-        if (err) {
-          console.error(`Linux service disable error: ${stderr}`);
-          if (stderr.includes('Permission denied') || stderr.includes('Interactive authentication required')) {
-            console.error(system
-              ? 'This operation requires root privileges. Try running with sudo.'
-              : 'User-level service unregister failed. Check D-Bus session.');
-          }
-          reject(err);
-        } else {
-          // Remove the service file
-          try {
-            fs.unlinkSync(servicePath);
-            console.log(`Service "${name}" unregistered successfully on Linux.`);
-            resolve(stdout);
-          } catch (rmErr) {
-            console.error(`Error removing service file: ${rmErr.message}`);
-            reject(rmErr);
-          }
-        }
-      });
-    }
-  });
+  if (!fs.existsSync(file)) {
+    fail(ErrorCode.NOT_FOUND, `The service '${name}' is not registered (${file} does not exist).`);
+  }
+  const stop = await systemctl(system, ['disable', '--now', `${name}.service`]);
+  checkManager(name, stop);
+  fs.rmSync(file, { force: true });
+  await reload(name, system);
+  await systemctl(system, ['reset-failed', `${name}.service`]);
+  return { name, platform: 'linux', system, unregistered: true, configPath: file };
 };
 
-/**
- * Start or stop a Linux service
- * @param {boolean} start - Whether to start (true) or stop (false) the service
- * @param {string} name - Service name
- * @param {boolean} system - Whether the service is system-wide
- * @returns {Promise<string>} - Command output
- */
+/** Starts or stops a registered service. */
 export const startStopService = async (start, name, system = true) => {
-  return new Promise((resolve, reject) => {
-    // Check if we need sudo for system-level services
-    const needsSudo = system;
-
-    // For user-level services, use --user flag
-    const userFlag = !system ? ' --user' : '';
-
-    const cmd = `${needsSudo ? 'sudo ' : ''}systemctl${userFlag} ${start ? 'start' : 'stop'} ${name}`;
-
-    exec(cmd, (err, stdout, stderr) => {
-      if (err) {
-        console.error(`Linux ${start ? 'start' : 'stop'} error: ${stderr}`);
-        if (stderr.includes('DBUS_SESSION_BUS_ADDRESS') || stderr.includes('Failed to connect to bus')) {
-          console.error('D-Bus session bus is not available. See documentation for user-level service setup.');
-        } else if (stderr.includes('Permission denied') || stderr.includes('Interactive authentication required')) {
-          console.error(system
-            ? 'This operation requires root privileges. Try running with sudo.'
-            : 'User-level service operation failed. Check D-Bus session.');
-        }
-        reject(err);
-      } else {
-        console.log(`Service "${name}" ${start ? 'started' : 'stopped'} successfully on Linux.`);
-        resolve(stdout);
-      }
-    });
-  });
+  mayChange(name, system, start ? 'start' : 'stop');
+  if (!fs.existsSync(unitPath(name, system))) {
+    fail(ErrorCode.NOT_FOUND, `The service '${name}' is not registered (${unitPath(name, system)} does not exist).`);
+  }
+  const result = await systemctl(system, [start ? 'start' : 'stop', `${name}.service`]);
+  if (result.code !== 0) {
+    checkManager(name, result);
+    failedCommand(`${start ? 'Starting' : 'Stopping'} the service '${name}'`, result);
+  }
+  const status = start
+    ? await waitFor(name, system, (s) => s === ServiceStatus.RUNNING || s === ServiceStatus.FAILED)
+    : await getServiceStatus(name, system);
+  return { name, platform: 'linux', system, status };
 };
 
-/**
- * Enable a Linux service
- * @param {string} name - Service name
- * @param {boolean} system - Whether the service is system-wide
- * @returns {Promise<string>} - Command output
- */
+/** Lets systemd start the service at boot (a system service) or when the user's manager starts. */
 export const enableService = async (name, system = true) => {
-  // Define service path based on system
-  const servicePath = system
-    ? `/etc/systemd/system/${name}.service`
-    : `${os.homedir()}/.config/systemd/user/${name}.service`;
-
-  return new Promise((resolve, reject) => {
-    if (!checkFileExists(servicePath, true, "enable")) {
-      return reject(new Error(`${servicePath} does not exist`));
-    }
-
-    // Check if we need sudo for system-level services
-    const needsSudo = servicePath.startsWith('/etc/');
-
-    // For user-level services, use --user flag
-    const userFlag = !system ? ' --user' : '';
-
-    const cmd = `${needsSudo ? 'sudo ' : ''}systemctl${userFlag} enable ${name}`;
-
-    exec(cmd, (err, stdout, stderr) => {
-      if (err) {
-        console.error(`Linux service enable error: ${stderr}`);
-        if (stderr.includes('DBUS_SESSION_BUS_ADDRESS') || stderr.includes('Failed to connect to bus')) {
-          console.error('D-Bus session bus is not available. See documentation for user-level service setup.');
-        } else if (stderr.includes('Permission denied') || stderr.includes('Interactive authentication required')) {
-          console.error(system
-            ? 'This operation requires root privileges. Try running with sudo.'
-            : 'User-level service enable failed. Make sure systemd user services are enabled.');
-        }
-        reject(err);
-      } else {
-        console.log(`Service "${name}" enabled successfully on Linux.`);
-        resolve(stdout);
-      }
-    });
-  });
+  mayChange(name, system, 'enable');
+  if (!fs.existsSync(unitPath(name, system))) {
+    fail(ErrorCode.NOT_FOUND, `The service '${name}' is not registered (${unitPath(name, system)} does not exist).`);
+  }
+  const result = await systemctl(system, ['enable', `${name}.service`]);
+  if (result.code !== 0) {
+    checkManager(name, result);
+    failedCommand(`Enabling the service '${name}'`, result);
+  }
+  return { name, platform: 'linux', system, enabled: true };
 };

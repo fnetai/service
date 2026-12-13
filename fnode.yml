@@ -1,0 +1,66 @@
+# @fnet/service: runs a program as a service the operating system keeps running, on macOS
+# (launchd), Linux (systemd) and Windows. The function is src/index.js; what it takes is
+# fnet/input.yaml.
+#
+#   frun test            the unit tests and a real lifecycle of a service of this user
+#   sudo frun test-system   the same lifecycle as system services (root)
+#   fnode build --ftag dev  also builds the command line program (and its MCP mode)
+name: service
+description: Runs a program as a service the operating system keeps running, on macOS, Linux and Windows.
+
+npm::name: "@fnet/service"
+s::repo.url: https://github.com/fnetai/service.git
+
+input: g::file://./fnet/input.yaml
+
+features:
+  s::runtime.type: bun
+  dts: true
+  app: false
+  cli: false
+  # The program, and its MCP mode (one tool: this function), are built for development and
+  # trying only. A package that can register services is a library first; its program is not
+  # installed with it.
+  t::dev::cli:
+    enabled: true
+    mcp:
+      enabled: true
+      tool:
+        name: service
+        description: >-
+          Manage a service the operating system keeps running: register a program, start, stop,
+          see its status, health and logs, unregister it. A system service needs root; a
+          service of the user (system: false) does not.
+
+commands:
+  test:
+    description: The unit tests, then a real lifecycle of a service of this user
+    usage: frun test
+    steps:
+      - bun test tests/unit
+      - bun tests/lifecycle.mjs
+
+  test-unit:
+    description: What the node writes (plist, unit file, checks), on any platform
+    usage: frun test-unit
+    steps:
+      - bun test tests/unit
+
+  test-system:
+    description: A real lifecycle of system services (needs root)
+    usage: sudo frun test-system
+    steps:
+      - bun tests/lifecycle.mjs --system
+
+  dev:
+    description: Build with the dev tag (the program too) and show its help
+    usage: frun dev
+    steps:
+      - fnode build --ftag dev
+      - fnode cli --help
+
+  node-deploy:
+    description: Publish the package to npm
+    usage: frun node-deploy
+    steps:
+      - fnode deploy
