@@ -103,7 +103,7 @@ const result = await service({ action, name, ...options });
 | Key | Default | |
 | --- | --- | --- |
 | `action` | | `register`, `unregister`, `start`, `stop`, `enable`, `status`, `health`, `inspect`, `logs` |
-| `name` | | `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`, not ending with `.` (Windows drops it: `foo.` would be `foo`'s folder), not a Windows device name (`CON`, `PRN`, `AUX`, `NUL`, `COM0`–`9`, `LPT0`–`9`, with or without an extension): it is a file name, a launchd label, a systemd unit and a Windows service at once. Reverse DNS on macOS (`ai.example.worker`). |
+| `name` | | `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`. For register also: not ending with `.` (Windows drops it: `foo.` would be `foo`'s folder), not a Windows device name (`CON`, `PRN`, `AUX`, `NUL`, `COM0`–`9`, `LPT0`–`9`, with or without an extension; a service 0.1.x registered under such a name can still be managed): it is a file name, a launchd label, a systemd unit and a Windows service at once. Reverse DNS on macOS (`ai.example.worker`). |
 | `description` | | register: one line |
 | `command` | | register: `[program, ...arguments]`. A program that is not a path is looked for on the PATH when it is registered and written as an absolute path (launchd and systemd search a short fixed PATH of their own). Numbers and booleans are taken as text. On Windows the program is an `.exe` or `.com` (read as Windows reads a name: `run.bat.` is `run.bat`). |
 | `env` | `{}` | variables; names `^[A-Za-z_][A-Za-z0-9_]*$`. Kept in a file readable by the service's account only, not in the definition (see "Variables"). |
@@ -185,8 +185,12 @@ user of the machine. So the variables are not in the plist or the unit:
   owned by the account the service runs as. It sits in
   `/Library/Application Support/fnet-service/<name>/` or
   `~/Library/Application Support/fnet-service/<name>/`. The plist runs
-  `/bin/sh -c 'set -a && . "$1" && set +a && shift && exec "$@"' fnet-service <file> <program> <args...>`.
+  `/bin/dash -c 'set -a && . "$1" && set +a && shift && exec "$@"' fnet-service <file> <program> <args...>`.
   The shell reads the file, then becomes the program: the same process, with the program's pid.
+  It is dash because macOS's `/bin/sh` is bash, which keeps `UID`, `EUID`, `PPID`,
+  `SHELLOPTS`, `BASHOPTS` and `BASH_VERSINFO` read-only: a file that set one would stop before
+  the program started. On a Mac without `/bin/dash`, `/bin/sh` is used and those names are
+  refused.
 - **Linux:** `/etc/fnet-service/<name>/environment` or
   `$XDG_CONFIG_HOME/fnet-service/<name>/environment` (`KEY="value"`, with `\`, `"`, `$` and a
   backquote escaped), 0600, named by `EnvironmentFile=`. systemd reads it itself before the
@@ -278,12 +282,21 @@ Nothing is downloaded. The host:
     service's account. It is locked before `service.json` is written.
   - The host is built as `fnet-service-host.exe.new` first, so a missing compiler leaves a
     service that is there as it was.
+  - **A replace changes the service in place** (`sc config`), and does not delete it and create
+    it again. A deleted service stays "marked for deletion" while any handle to it is open
+    (services.msc, a host that has not ended yet). Neither a new service nor the old one could
+    then be made under its name. If the change fails, the old files (kept as `.previous`) and
+    the old `binPath`, start type and account are put back.
+  - A service that is there but whose configuration `sc qc` cannot read is taken as not this
+    node's.
 - **Arguments** are quoted by the rules of `CommandLineToArgvW`.
 - **Only an `.exe` or `.com` program:** Windows runs a `.bat` or `.cmd` through cmd.exe, which
   reads `&` and `|` in its arguments. Name the `.exe`, or run `cmd.exe` yourself.
 - **Status** comes from `sc queryex`: `STATE`, `WIN32_EXIT_CODE`, `SERVICE_EXIT_CODE`, `PID`.
-- **sc's errors** are read from its line `[SC] ... FAILED <code>:`, not from its exit code: on
-  windows-latest the exit code arrived cut to its low byte (1060, "does not exist", as 36).
+- **sc's errors** are read from its own line (`[SC] OpenService FAILED 1060:`, in the words of
+  the system's language: the number before the colon), not from its exit code. On
+  windows-latest the exit code arrived cut to its low byte (1060, "does not exist", as 36). An
+  error also matches when only its low byte is there.
 - **An administrator** is a process whose token has the high integrity level, read from
   `whoami /groups`. `net session` would need the Server service.
 
@@ -324,7 +337,12 @@ broke a program whose stdout is a protocol (an MCP server on stdio).
 - **No control characters.** A line break would start a new line of a unit file or a script.
 - **Variables in an owner-only file**, never in a definition that `launchctl print` or
   `systemctl show` shows to everyone.
-- **Only its own services** are changed, unless `force: true`.
+- **Only its own services** are changed, unless `force: true`. On macOS a job loaded under the
+  name without a plist at the node's place (a vendor's agent in `/Library/LaunchAgents`) is not
+  its own either.
+- **Everything that can be checked is checked before an old service is touched** by a replace
+  (the account, the program, ownership). A failed replace restores the old files with their
+  modes, and their enabled or disabled state.
 - **Files are written and read without being led elsewhere.** A temporary file is made with
   O_EXCL and its mode set before anything is in it, then renamed into place. Files are read
   with O_NOFOLLOW.

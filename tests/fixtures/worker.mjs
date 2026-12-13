@@ -6,7 +6,7 @@
 
 console.log(`worker started pid=${process.pid}`);
 console.log(`argv=${JSON.stringify(process.argv.slice(2))}`);
-console.log(`env=${JSON.stringify({ A: process.env.WORKER_A, B: process.env.WORKER_B })}`);
+console.log(`env=${JSON.stringify({ A: process.env.WORKER_A, B: process.env.WORKER_B, UID: process.env.UID })}`);
 console.log(`cwd=${process.cwd()}`);
 console.error('worker stderr line');
 

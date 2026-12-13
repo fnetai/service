@@ -51,9 +51,14 @@ const DOES_NOT_EXIST = 1060;
  */
 const scError = (result) => {
   if (result.code === 0) return 0;
-  const said = `${result.stdout}\n${result.stderr}`.match(/FAILED (\d+):/);
+  // "[SC] OpenService FAILED 1060:", in the words of the system's language: the number before
+  // the colon on sc's own line.
+  const said = `${result.stdout}\n${result.stderr}`.match(/\[SC\][^\r\n]*?\s(\d{2,5}):/);
   return said ? Number(said[1]) : result.code;
 };
+
+/** Whether an sc error is the Windows error n, also when only its low byte arrived. */
+const isError = (error, n) => error === n || (error > 0 && error < 256 && error === (n & 0xff));
 
 const SID = {
   SYSTEM: '*S-1-5-18',
@@ -123,7 +128,7 @@ const mayChange = async (name, system, action) => {
 /** What sc queryex says of the service, or null when it is not there. */
 const describe = async (name) => {
   const result = await run(SC(), ['queryex', name]);
-  if (scError(result) === DOES_NOT_EXIST) return null;
+  if (isError(scError(result), DOES_NOT_EXIST)) return null;
   if (result.code !== 0) failedCommand(`Reading the service '${name}'`, result);
   const number = (key) => {
     const match = result.stdout.match(new RegExp(`^\\s*${key}\\s*:\\s*(\\d+)`, 'm'));
@@ -150,10 +155,15 @@ const configuration = async (name) => {
   };
 };
 
-/** Whose service it is: 'ours' (it runs our host), 'legacy' (0.1.x's wrapper), 'foreign', null. */
+/**
+ * Whose service it is: 'ours' (it runs our host), 'legacy' (0.1.x's wrapper), 'foreign', or
+ * null when there is none. A service that is there but whose configuration cannot be read is
+ * foreign: nothing says it is ours.
+ */
 const ownership = async (name) => {
+  if (!(await describe(name))) return null;
   const service = await configuration(name);
-  if (!service) return null;
+  if (!service) return 'foreign';
   const binPath = service.binPath.toLowerCase();
   if (binPath.includes(where(name).host.toLowerCase())) return 'ours';
   if (binPath.replace(/"/g, '').endsWith(`${name}-wrapper.cmd`.toLowerCase())) return 'legacy';
@@ -241,6 +251,8 @@ const icacls = async (target, args) => {
  */
 const lockDown = async (dir, account) => {
   fs.mkdirSync(dir, { recursive: true });
+  // The service accounts a replaced service ran as lose what they were given.
+  await icacls(dir, ['/remove:g', SID.LOCAL_SERVICE, SID.NETWORK_SERVICE, '/t', '/c', '/q']);
   await icacls(dir, [
     '/inheritance:r', '/q',
     '/grant:r', `${SID.SYSTEM}:(OI)(CI)F`, `${SID.ADMINISTRATORS}:(OI)(CI)F`,
@@ -284,9 +296,11 @@ const waitForState = async (name, want, ms = 30_000) => {
 const sc = async (doing, args, accept = []) => {
   const result = await run(SC(), args);
   const error = scError(result);
-  if (error !== 0 && !accept.includes(error)) failedCommand(doing, { ...result, code: error });
+  if (error !== 0 && !accept.some((n) => isError(error, n))) failedCommand(doing, { ...result, code: error });
   return result;
 };
+
+const startType = (code) => (code === 2 ? 'auto' : code === 4 ? 'disabled' : 'demand');
 
 /** Registers (builds the host, creates the service) or unregisters (stops and deletes it) a service. */
 export const manageService = async (register, config) => {
@@ -300,17 +314,19 @@ export const manageService = async (register, config) => {
       fail(ErrorCode.INVALID, `A Windows service of '${name}' can run as LocalSystem (the default), LocalService or NetworkService; another account needs its password, which this node does not take.`);
     }
 
-    const existing = await configuration(name);
-    if (existing && !config.replace) {
+    const state = await describe(name);
+    if (state && !config.replace) {
       fail(ErrorCode.EXISTS, `The service '${name}' is already registered. Unregister it first, or register with replace: true.`);
     }
-    if (existing) await mayTouch(name, config, 'replace');
+    if (state) await mayTouch(name, config, 'replace');
+    const existing = state ? await configuration(name) : null;
+    if (state && !existing) fail(ErrorCode.FAILED, `The configuration of the service '${name}' cannot be read (sc qc), so it is not replaced.`);
 
     // The host is built first, beside the files it will replace: a missing compiler or a failed
     // build leaves a service that is there as it was.
     await lockDown(place.dir, account);
     fs.mkdirSync(place.logs, { recursive: true });
-    if (account.sid) await icacls(place.logs, ['/grant', `${account.sid}:(OI)(CI)M`, '/q']);
+    if (account.sid) await icacls(place.logs, ['/grant:r', `${account.sid}:(OI)(CI)M`, '/q']);
     const staged = `${place.host}.new`;
     await compileHost(place.dir, staged);
     const json = JSON.stringify({
@@ -327,55 +343,75 @@ export const manageService = async (register, config) => {
       stderr: path.join(place.logs, 'stderr.log'),
       hostLog: path.join(place.logs, 'host.log')
     }, null, 2);
+    const binPath = `${quoteArgument(place.host)} ${quoteArgument(place.config)}`;
+    const password = account.sid ? ['password=', ''] : [];
 
-    let previous = null;
-    if (existing) {
-      const state = await describe(name);
-      previous = { ...existing, running: state?.state === 4 };
-      if (previous.running) {
-        await run(SC(), ['stop', name]);
-        await waitForState(name, [1]);
-      }
-      await sc(`Deleting the service '${name}'`, ['delete', name], [1072]);
-      for (const file of [place.host, place.config]) if (fs.existsSync(file)) fs.renameSync(file, `${file}.previous`);
+    // A replace changes the service in place (sc config): a deleted service can stay "marked for
+    // deletion" while a handle to it is open, and then neither a new one nor the old one could
+    // be made again under its name.
+    const wasRunning = state ? state.state !== 1 : false;
+    if (wasRunning) {
+      await run(SC(), ['stop', name]);
+      await waitForState(name, [1]);
+    }
+    for (const file of [place.host, place.config]) {
+      fs.rmSync(`${file}.previous`, { force: true });
+      if (existing && fs.existsSync(file)) fs.renameSync(file, `${file}.previous`);
     }
 
+    let created = false;
     try {
       fs.renameSync(staged, place.host);
       fs.writeFileSync(place.config, json, 'utf8');
-      await sc(`Creating the service '${name}'`, [
-        'create', name,
-        'binPath=', `${quoteArgument(place.host)} ${quoteArgument(place.config)}`,
-        'start=', config.autoStart ? 'auto' : 'demand',
-        'obj=', account.obj,
-        'DisplayName=', name
-      ]);
-      await sc(`Describing the service '${name}'`, ['description', name, config.description]);
-      if (config.restart !== 'never') {
-        // The host starts the program again; this starts the host again if it ends itself.
-        await sc(`Setting the recovery of '${name}'`, ['failure', name, 'reset=', '86400', 'actions=', 'restart/5000/restart/5000/restart/30000']);
-      }
-      if (config.autoStart) {
-        await sc(`Starting the service '${name}'`, ['start', name]);
-      }
-    } catch (error) {
-      await run(SC(), ['delete', name]);
-      fs.rmSync(staged, { force: true });
-      fs.rmSync(place.host, { force: true });
-      fs.rmSync(place.config, { force: true });
-      if (previous) {
-        for (const file of [place.host, place.config]) if (fs.existsSync(`${file}.previous`)) fs.renameSync(`${file}.previous`, file);
-        await run(SC(), [
-          'create', name, 'binPath=', previous.binPath,
-          'start=', previous.startType === 2 ? 'auto' : previous.startType === 4 ? 'disabled' : 'demand',
-          ...(previous.account ? ['obj=', previous.account] : []),
-          'DisplayName=', name
+      if (existing) {
+        await sc(`Changing the service '${name}'`, [
+          'config', name, 'binPath=', binPath, 'start=', config.autoStart ? 'auto' : 'demand',
+          'obj=', account.obj, ...password, 'DisplayName=', name
         ]);
-        if (previous.running) await run(SC(), ['start', name]);
+      } else {
+        await sc(`Creating the service '${name}'`, [
+          'create', name, 'binPath=', binPath, 'start=', config.autoStart ? 'auto' : 'demand',
+          'obj=', account.obj, ...password, 'DisplayName=', name
+        ]);
+        created = true;
+      }
+      if (config.autoStart) await sc(`Starting the service '${name}'`, ['start', name], [1056]);
+    } catch (error) {
+      // Only what this call made is taken away; a service that was there is put back as it was.
+      await run(SC(), ['stop', name]);
+      await waitForState(name, [1], 15_000);
+      if (created) await run(SC(), ['delete', name]);
+      try {
+        fs.rmSync(staged, { force: true });
+        for (const file of [place.host, place.config]) {
+          if (fs.existsSync(`${file}.previous`)) {
+            fs.rmSync(file, { force: true });
+            fs.renameSync(`${file}.previous`, file);
+          } else if (created || !existing) {
+            fs.rmSync(file, { force: true });
+          }
+        }
+      } catch {
+        // A file still held: the .previous files stay beside it, named for what they are.
+      }
+      if (existing) {
+        await run(SC(), [
+          'config', name, 'binPath=', existing.binPath, 'start=', startType(existing.startType),
+          ...(existing.account ? ['obj=', existing.account] : [])
+        ]);
+        if (wasRunning) await run(SC(), ['start', name]);
       }
       throw error;
     }
     for (const file of [place.host, place.config]) fs.rmSync(`${file}.previous`, { force: true });
+
+    await run(SC(), ['description', name, config.description]);
+    if (config.restart !== 'never') {
+      // The host starts the program again; this starts the host again if it ends itself.
+      await run(SC(), ['failure', name, 'reset=', '86400', 'actions=', 'restart/5000/restart/5000/restart/30000']);
+    } else {
+      await run(SC(), ['failure', name, 'reset=', '0', 'actions=', '']);
+    }
 
     const service = config.autoStart ? await waitForState(name, [4, 1], 10_000) : await describe(name);
     return {

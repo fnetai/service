@@ -107,7 +107,8 @@ async function main() {
   const main = `${prefix}.main`;
   const registered = await register(main, {
     command: [runtime, worker, ...tricky],
-    env: { WORKER_A: 'x<y & "z" it\'s `q` \\', WORKER_B: '50% of $PATH' },
+    // UID is kept read-only by bash, which is macOS's /bin/sh: the variables must not be read by it.
+    env: { WORKER_A: 'x<y & "z" it\'s `q` \\', WORKER_B: '50% of $PATH', UID: '4242' },
     wdir
   });
   check('register returns registered: true', registered?.registered === true, registered);
@@ -116,7 +117,7 @@ async function main() {
   await sleep(1500);
   const logs = await call({ action: 'logs', name: main, lines: 20 });
   check('every argument arrives as written', logs.includes(`argv=${JSON.stringify(tricky)}`), logs);
-  check('every variable arrives as written', logs.includes(`env=${JSON.stringify({ A: 'x<y & "z" it\'s `q` \\', B: '50% of $PATH' })}`), logs);
+  check('every variable arrives as written', logs.includes(`env=${JSON.stringify({ A: 'x<y & "z" it\'s `q` \\', B: '50% of $PATH', UID: '4242' })}`), logs);
   check('it runs in its working directory', logs.includes(`cwd=${fs.realpathSync(wdir)}`) || logs.includes(`cwd=${wdir}`), logs);
   check('stderr is in the logs', logs.includes('worker stderr line'), logs);
 
@@ -208,8 +209,8 @@ async function main() {
   for (const [what, config, code] of [
     ['a name with a slash', { action: 'status', name: '../evil' }, 'SERVICE_INVALID'],
     ['a name with a space', { action: 'status', name: 'two words' }, 'SERVICE_INVALID'],
-    ['a name Windows keeps for a device', { action: 'status', name: 'NUL' }, 'SERVICE_INVALID'],
-    ['a name ending with a dot', { action: 'status', name: `${prefix}.` }, 'SERVICE_INVALID'],
+    ['register under a name Windows keeps for a device', { action: 'register', name: 'NUL', description: 'x', command: [runtime] }, 'SERVICE_INVALID'],
+    ['register under a name ending with a dot', { action: 'register', name: `${prefix}.`, description: 'x', command: [runtime] }, 'SERVICE_INVALID'],
     ['a program that is not there', { action: 'register', name: `${prefix}.missing`, description: 'x', command: ['/no/such/program'] }, 'SERVICE_INVALID'],
     ['an argument with a line break', { action: 'register', name: `${prefix}.newline`, description: 'x', command: [runtime, 'a\nb'] }, 'SERVICE_INVALID'],
     ['unregister of a service that is not there', { action: 'unregister', name: `${prefix}.nothing` }, 'SERVICE_NOT_FOUND']

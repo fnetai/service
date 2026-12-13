@@ -116,7 +116,7 @@ const ownership = (name, system) => {
   return 'foreign';
 };
 
-const mayTouch = (name, system, config, action) => {
+const mayTouch = async (name, system, config, action) => {
   if (ownership(name, system) === 'foreign' && !config.force) {
     fail(
       ErrorCode.FOREIGN,
@@ -281,17 +281,26 @@ export const manageService = async (register, config) => {
   mayChange(name, system, register ? 'register' : 'unregister');
 
   if (register) {
+    // Everything that can be checked is checked before an old service is touched.
+    if (system && config.user) {
+      const account = await run(tool('id'), ['-u', config.user]);
+      if (account.code !== 0) fail(ErrorCode.INVALID, `The user '${config.user}' is not an account of this system.`);
+    }
+
     let previous = null;
     if (fs.existsSync(place.unit)) {
       if (!config.replace) {
         fail(ErrorCode.EXISTS, `The service '${name}' is already registered (${place.unit}). Unregister it first, or register with replace: true.`);
       }
-      mayTouch(name, system, config, 'replace');
+      await mayTouch(name, system, config, 'replace');
       const before = await describe(name, system);
+      const enabled = await systemctl(system, ['is-enabled', `${name}.service`]);
       previous = {
         unit: readFileSafely(place.unit),
+        unitMode: fs.lstatSync(place.unit).mode & 0o777,
         environment: readFileSafely(place.environment),
-        running: before?.active === 'active' || before?.active === 'activating'
+        running: before?.active === 'active' || before?.active === 'activating',
+        enabled: enabled.stdout.trim() === 'enabled'
       };
       await remove(name, system);
     } else {
@@ -300,11 +309,6 @@ export const manageService = async (register, config) => {
       if (unit && unit.load && unit.load !== 'not-found') {
         fail(ErrorCode.EXISTS, `systemd already has a unit named '${name}.service', not registered by this node. Choose another name.`);
       }
-    }
-
-    if (system && config.user) {
-      const account = await run(tool('id'), ['-u', config.user]);
-      if (account.code !== 0) fail(ErrorCode.INVALID, `The user '${config.user}' is not an account of this system.`);
     }
 
     try {
@@ -318,10 +322,13 @@ export const manageService = async (register, config) => {
           fs.mkdirSync(place.support, { recursive: true, mode: 0o700 });
           writeFileSafely(place.environment, previous.environment, { mode: 0o600 });
         }
-        writeFileSafely(place.unit, previous.unit);
+        writeFileSafely(place.unit, previous.unit, { mode: previous.unitMode });
       }
       await systemctl(system, ['daemon-reload']);
-      if (previous?.unit) await systemctl(system, ['enable', ...(previous.running ? ['--now'] : []), `${name}.service`]);
+      if (previous?.unit) {
+        if (previous.enabled) await systemctl(system, ['enable', `${name}.service`]);
+        if (previous.running) await systemctl(system, ['start', `${name}.service`]);
+      }
       throw error;
     }
 
@@ -342,7 +349,7 @@ export const manageService = async (register, config) => {
   if (!fs.existsSync(place.unit)) {
     fail(ErrorCode.NOT_FOUND, `The service '${name}' is not registered (${place.unit} does not exist).`);
   }
-  mayTouch(name, system, config, 'unregister');
+  await mayTouch(name, system, config, 'unregister');
   await remove(name, system);
   return { name, platform: 'linux', system, unregistered: true, configPath: place.unit };
 };
@@ -352,7 +359,7 @@ export const startStopService = async (start, name, system = true, config = {}) 
   mayChange(name, system, start ? 'start' : 'stop');
   const { unit } = where(name, system);
   if (!fs.existsSync(unit)) fail(ErrorCode.NOT_FOUND, `The service '${name}' is not registered (${unit} does not exist).`);
-  mayTouch(name, system, config, start ? 'start' : 'stop');
+  await mayTouch(name, system, config, start ? 'start' : 'stop');
   const result = await systemctl(system, [start ? 'start' : 'stop', `${name}.service`]);
   if (result.code !== 0) {
     checkManager(name, result);
@@ -369,7 +376,7 @@ export const enableService = async (name, system = true, config = {}) => {
   mayChange(name, system, 'enable');
   const { unit } = where(name, system);
   if (!fs.existsSync(unit)) fail(ErrorCode.NOT_FOUND, `The service '${name}' is not registered (${unit} does not exist).`);
-  mayTouch(name, system, config, 'enable');
+  await mayTouch(name, system, config, 'enable');
   const result = await systemctl(system, ['enable', `${name}.service`]);
   if (result.code !== 0) {
     checkManager(name, result);

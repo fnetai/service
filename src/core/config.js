@@ -31,10 +31,15 @@ export const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
  */
 const DEVICE = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?$/i;
 
-/** Why a name is refused, or null. */
-export const nameProblem = (name) => {
+/**
+ * Why a name is refused, or null. The rules about a trailing dot and device names came with
+ * 0.2.0 and are kept for register, so a service 0.1.x registered under such a name can still be
+ * stopped and unregistered.
+ */
+export const nameProblem = (name, registering = true) => {
   if (typeof name !== 'string' || !name.trim()) return 'Service name is required';
   if (!NAME.test(name)) return `Service name '${name}' is not allowed: letters, digits, '.', '_' and '-' only, starting with a letter or a digit, at most 128 characters`;
+  if (!registering) return null;
   // Windows drops a dot at the end of a file name: 'foo.' would be the folder of 'foo'.
   if (name.endsWith('.')) return `Service name '${name}' is not allowed: it must not end with '.'`;
   if (DEVICE.test(name)) return `Service name '${name}' is not allowed: Windows keeps it for a device`;
@@ -119,7 +124,7 @@ export const readConfig = (input) => {
     errors.push(`Invalid action '${action}'. Must be one of: ${ACTIONS.join(', ')}`);
   }
 
-  const badName = nameProblem(name);
+  const badName = nameProblem(name, action === 'register');
   if (badName) errors.push(badName);
 
   const flag = (key, value) => {
