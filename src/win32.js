@@ -44,6 +44,17 @@ const tool = (name) => path.join(root(), 'System32', name);
 const SC = () => tool('sc.exe');
 const DOES_NOT_EXIST = 1060;
 
+/**
+ * The error sc.exe reports. Its exit code is the Windows error, but it can reach us cut to its
+ * low byte (1060 arrives as 36), so the error is read from what sc says: "[SC] OpenService
+ * FAILED 1060:". Only that line is read: a PID or a name holding 1060 is not an error.
+ */
+const scError = (result) => {
+  if (result.code === 0) return 0;
+  const said = `${result.stdout}\n${result.stderr}`.match(/FAILED (\d+):/);
+  return said ? Number(said[1]) : result.code;
+};
+
 const SID = {
   SYSTEM: '*S-1-5-18',
   LOCAL_SERVICE: '*S-1-5-19',
@@ -112,7 +123,7 @@ const mayChange = async (name, system, action) => {
 /** What sc queryex says of the service, or null when it is not there. */
 const describe = async (name) => {
   const result = await run(SC(), ['queryex', name]);
-  if (result.code === DOES_NOT_EXIST) return null;
+  if (scError(result) === DOES_NOT_EXIST) return null;
   if (result.code !== 0) failedCommand(`Reading the service '${name}'`, result);
   const number = (key) => {
     const match = result.stdout.match(new RegExp(`^\\s*${key}\\s*:\\s*(\\d+)`, 'm'));
@@ -195,7 +206,7 @@ export const checkServiceHealth = async (name) => {
 /** What the service manager says of the service, and the service.json it runs. */
 export const inspectServiceConfig = async (name) => {
   const qc = await run(SC(), ['qc', name]);
-  if (qc.code === DOES_NOT_EXIST || qc.code !== 0) {
+  if (qc.code !== 0) {
     fail(ErrorCode.NOT_FOUND, `Service "${name}" not found or cannot be accessed: ${(qc.stderr || qc.stdout).trim()}`);
   }
   const { config } = where(name);
@@ -272,7 +283,8 @@ const waitForState = async (name, want, ms = 30_000) => {
 
 const sc = async (doing, args, accept = []) => {
   const result = await run(SC(), args);
-  if (result.code !== 0 && !accept.includes(result.code)) failedCommand(doing, result);
+  const error = scError(result);
+  if (error !== 0 && !accept.includes(error)) failedCommand(doing, { ...result, code: error });
   return result;
 };
 
