@@ -1,0 +1,80 @@
+name: test
+
+# The unit tests and the build anywhere; then a real lifecycle of a service on each platform:
+# register → status → logs → stop (and it stays stopped) → start → unregister, with arguments and
+# variables a shell or a file format would break. Runners are thrown away after the job, so the
+# system services the test registers touch nothing that stays.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - run: bun test tests/unit
+
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: npm install --global @fnet/cli
+      - name: Build the library, and the program with its MCP mode
+        run: |
+          fnode build
+          fnode build --ftag dev
+          fnode cli --help > /dev/null
+
+  lifecycle:
+    name: lifecycle (${{ matrix.os }}, ${{ matrix.level }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, level: user }
+          - { os: macos-latest, level: system }
+          - { os: ubuntu-latest, level: user }
+          - { os: ubuntu-latest, level: system }
+          - { os: windows-latest, level: system }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+
+      - name: A service of this user
+        if: matrix.level == 'user' && runner.os == 'macOS'
+        run: bun tests/lifecycle.mjs
+
+      - name: A service of this user (the user's systemd manager, with lingering on)
+        if: matrix.level == 'user' && runner.os == 'Linux'
+        run: |
+          sudo loginctl enable-linger "$USER"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          for i in $(seq 1 30); do systemctl --user is-system-running >/dev/null 2>&1 && break; [ -S "$XDG_RUNTIME_DIR/systemd/private" ] && break; sleep 1; done
+          systemctl --user is-system-running || true
+          bun tests/lifecycle.mjs
+
+      - name: System services (root)
+        if: matrix.level == 'system' && runner.os != 'Windows'
+        run: sudo -E "$(command -v bun)" tests/lifecycle.mjs --system
+
+      - name: Windows services (the runner is an administrator)
+        if: runner.os == 'Windows'
+        run: bun tests/lifecycle.mjs --system

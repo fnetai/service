@@ -1,44 +1,63 @@
 $schema: "https://json-schema.org/draft/2020-12/schema"
 type: object
+description: >-
+  An action on a service. register needs a description and a command; the others need only the
+  name. A system service (system: true, the default) needs root or an administrator; a service of
+  the user (system: false) needs neither, and is not supported on Windows.
 properties:
   action:
     type: string
     description: "The operation to perform on the service"
-    enum: ["register", "unregister", "start", "stop", "enable", "status", "health", "inspect"]
+    enum: ["register", "unregister", "start", "stop", "enable", "status", "health", "inspect", "logs"]
   name:
     type: string
-    description: "Service identifier"
+    description: "Service identifier: letters, digits, '.', '_' and '-', starting with a letter or a digit (reverse DNS on macOS: ai.example.worker)"
+    pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
   description:
     type: string
     description: "Service description (required for registration)"
   command:
     type: array
-    description: "Command array to execute (required for registration)"
-    items:
-      type: string
+    description: "The program and its arguments (required for registration). The program is found on the PATH when it is not a path; each argument reaches it as written, with no shell."
+    # No type on the items: the program reads an argument of digits only (a port) as a number,
+    # and the node takes it as text.
+    items: {}
   user:
     type: string
-    description: "User account to run the service"
+    description: "The account a system service runs as (macOS and Linux: a user; Windows: LocalSystem, LocalService or NetworkService)"
   env:
     type: object
-    description: "Environment variables for the service"
-    additionalProperties:
-      type: string
+    description: "Environment variables for the service (a number or a boolean is taken as text)"
+    additionalProperties: true
   wdir:
     type: string
     description: "Working directory for the service"
+  system:
+    type: boolean
+    description: "Whether to register as system-wide service (true) or user-level service (false)"
+    default: true
   autoStart:
     type: boolean
     description: "Whether to start the service automatically on registration or system startup"
     default: true
   restartOnFailure:
     type: boolean
-    description: "Whether to restart the service automatically if it fails or stops"
+    description: "Whether to restart the service automatically if it fails or stops (true: whenever it ends; false: never)"
     default: true
-  system:
+  restart:
+    type: string
+    description: "When to start the program again: always (whenever it ends), on-failure (when it ends with an error), never. Overrides restartOnFailure."
+    enum: ["always", "on-failure", "never"]
+  replace:
     type: boolean
-    description: "Whether to register as system-wide service (true) or user-level service (false)"
-    default: true
+    description: "register: replace a service of the same name instead of refusing"
+    default: false
+  lines:
+    type: integer
+    description: "logs: how many of the last lines"
+    minimum: 1
+    maximum: 10000
+    default: 50
 required:
   - action
   - name
