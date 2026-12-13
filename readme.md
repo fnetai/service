@@ -29,45 +29,47 @@ await service({ action: 'unregister', name: 'ai.example.worker', system: false }
 
 | Action | Does | Returns |
 | --- | --- | --- |
-| `register` | writes the service's definition and, with `autoStart`, starts it now and at boot or login | `{ name, platform, system, registered: true, status, configPath, logs? }` |
+| `register` | writes the service's definition and, with `autoStart`, starts it now and at boot or login | `{ name, platform, system, registered: true, status, configPath, environmentPath?, logs? }` |
 | `unregister` | stops it and removes its definition; what it wrote to its logs is kept | `{ name, platform, system, unregistered: true, configPath, logs }` |
 | `start` | starts it | `{ name, platform, system, status }` |
 | `stop` | stops it, and it stays stopped | `{ name, platform, system, status }` |
 | `enable` | lets it start at boot or login | `{ name, platform, system, enabled: true }` |
 | `status` | | `'running'`, `'stopped'`, `'failed'`, or `'unknown'` (not registered) |
 | `health` | | `{ healthy, status, pid, lastExitCode, timestamp, logs? }` |
-| `inspect` | | `{ name, platform, configType, configPath, configContent, serviceLevel, timestamp }` |
+| `inspect` | | `{ name, platform, configType, configPath, configContent, serviceLevel, registeredBy, timestamp }` |
 | `logs` | | the last `lines` lines the service wrote (default 50), as text |
 
 ## Options
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `name` | | letters, digits, `.`, `_`, `-`, starting with a letter or a digit; reverse DNS on macOS (`ai.example.worker`) |
+| `name` | | letters, digits, `.`, `_`, `-`, starting with a letter or a digit, not ending with `.`, not a Windows device name (`CON`, `NUL`, ...); reverse DNS on macOS (`ai.example.worker`) |
 | `description` | | register: one line |
-| `command` | | register: the program and its arguments. A program that is not a path is found on the PATH when it is registered. Each argument reaches it as written: there is no shell. |
-| `env` | `{}` | environment variables. A definition that holds them is readable by its owner only. |
+| `command` | | register: the program and its arguments. A program that is not a path is found on the PATH when it is registered. Each argument reaches it as written: there is no shell. On Windows the program is an `.exe` or `.com`. |
+| `env` | `{}` | environment variables. They are kept in a file of their own, readable by the service's account only, not in the definition: `launchctl print` and `systemctl show` show a definition's variables to any user. |
 | `wdir` | | working directory |
 | `user` | | the account a system service runs as (Windows: `LocalSystem`, `LocalService`, `NetworkService`) |
 | `system` | `true` | a system service (root, or an administrator) or a service of the user (`false`, no root; not on Windows) |
 | `autoStart` | `true` | start it now, and at boot (system) or login (user) |
 | `restartOnFailure` | `true` | start it again whenever it ends; `false`: never |
 | `restart` | | `always`, `on-failure` (only when it ends with an error), `never`. Says more than `restartOnFailure`, and wins over it. |
-| `replace` | `false` | register: replace a service of the same name instead of refusing |
+| `replace` | `false` | register: replace a service of the same name instead of refusing. If the new one fails, the old one is put back. |
+| `force` | `false` | act on a service this node did not register (`unregister`, `start`, `stop`, `enable`, `replace`) |
 | `lines` | `50` | logs: how many lines |
 
 ## Where things are
 
 | | macOS | Linux | Windows |
 | --- | --- | --- | --- |
-| system service | `/Library/LaunchDaemons/<name>.plist` | `/etc/systemd/system/<name>.service` | `%ProgramData%\fnet-service\<name>\` |
+| system service | `/Library/LaunchDaemons/<name>.plist` | `/etc/systemd/system/<name>.service` | `%ProgramFiles%\fnet-service\<name>\` |
 | service of the user | `~/Library/LaunchAgents/<name>.plist` | `~/.config/systemd/user/<name>.service` | not supported |
-| logs | `/Library/Logs/fnet-service/<name>/` or `~/Library/Logs/fnet-service/<name>/` | the journal (`journalctl -u <name>`) | `%ProgramData%\fnet-service\<name>\logs\` |
+| variables | `.../Application Support/fnet-service/<name>/environment` | `/etc/fnet-service/<name>/environment` or `~/.config/fnet-service/<name>/environment` (`EnvironmentFile=`) | in `service.json` |
+| logs | `/Library/Logs/fnet-service/<name>/` or `~/Library/Logs/fnet-service/<name>/` (readable by the account) | the journal (`journalctl -u <name>`) | `...\<name>\logs\` |
 
 On Windows a small service host is compiled for each service when it is registered, by the C#
 compiler of the .NET Framework that Windows carries: a plain program cannot answer the service
-control manager. Its folder belongs to the Administrators, and only SYSTEM and the
-Administrators may change it.
+control manager. Its folder is in Program Files, where a user can make nothing, and it is open
+to SYSTEM, the Administrators and the service's account only.
 
 ## Errors
 
@@ -79,6 +81,7 @@ Every error is a `ServiceError` with a `code`, and its message says what to do:
 | `SERVICE_NEEDS_ROOT` | the action changes a system service and the process is not root (not an administrator on Windows). Nothing asks for a password. |
 | `SERVICE_EXISTS` | register: a service of that name is there |
 | `SERVICE_NOT_FOUND` | the service is not registered |
+| `SERVICE_FOREIGN` | the service was not registered by this node (one of the system, of a package, of another tool), and the call would change it; `force: true` says it may |
 | `SERVICE_COMMAND_FAILED` | launchctl, systemctl or sc refused; `details` has the command, its exit code and its output |
 | `SERVICE_UNSUPPORTED` | the platform, or a service of the user on Windows |
 
@@ -103,6 +106,9 @@ try {
   service runs elsewhere (`~/.fnet/bin`, `/usr/local`, `/opt`).
 - **sudo and a service of the user.** Under sudo, a service of the user would belong to root,
   so it is refused. Register it as the user.
+- **Only its own services.** A name that is a service of the system or of another tool (`sshd`,
+  a vendor's daemon) is left alone unless the call says `force: true`. Services registered by
+  0.1.x are recognised as its own.
 
 ## From a flow, the terminal, an assistant
 

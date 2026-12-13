@@ -40,6 +40,8 @@ queries:
   - "Why does my macOS service hang and show running?"
   - "Why can a service of the user not be registered with sudo?"
   - "Why does systemctl --user fail with Failed to connect to bus?"
+  - "Are the environment variables of a service secret?"
+  - "Why does @fnet/service refuse to stop a service it did not register?"
 
   # Noun/keyword phrases
   - "@fnet/service"
@@ -49,7 +51,9 @@ queries:
   - "Windows service host csc"
   - "restartOnFailure restart always on-failure never"
   - "autoStart"
-  - "SERVICE_NEEDS_ROOT SERVICE_EXISTS SERVICE_NOT_FOUND SERVICE_INVALID"
+  - "SERVICE_NEEDS_ROOT SERVICE_EXISTS SERVICE_NOT_FOUND SERVICE_INVALID SERVICE_FOREIGN"
+  - "force: true"
+  - "EnvironmentFile"
   - "launchctl bootstrap bootout kickstart print"
   - "systemctl show ActiveState"
   - "sc create sc queryex"
@@ -71,6 +75,7 @@ queries:
   - "is a system service, and register needs root"
   - "it would belong to root. Run it as the user, without sudo"
   - "bun would like to access files in your Desktop folder"
+  - "was not registered by @fnet/service, so unregister leaves it alone"
 ---
 
 # `@fnet/service`
@@ -98,17 +103,18 @@ const result = await service({ action, name, ...options });
 | Key | Default | |
 | --- | --- | --- |
 | `action` | | `register`, `unregister`, `start`, `stop`, `enable`, `status`, `health`, `inspect`, `logs` |
-| `name` | | `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`: it is a file name, a launchd label, a systemd unit and a Windows service at once. Reverse DNS on macOS (`ai.example.worker`). |
+| `name` | | `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`, not ending with `.` (Windows drops it: `foo.` would be `foo`'s folder), not a Windows device name (`CON`, `PRN`, `AUX`, `NUL`, `COM0`–`9`, `LPT0`–`9`, with or without an extension): it is a file name, a launchd label, a systemd unit and a Windows service at once. Reverse DNS on macOS (`ai.example.worker`). |
 | `description` | | register: one line |
-| `command` | | register: `[program, ...arguments]`. A program that is not a path is looked for on the PATH when it is registered and written as an absolute path (launchd and systemd search a short fixed PATH of their own). Numbers and booleans are taken as text. |
-| `env` | `{}` | variables; names `^[A-Za-z_][A-Za-z0-9_]*$` |
+| `command` | | register: `[program, ...arguments]`. A program that is not a path is looked for on the PATH when it is registered and written as an absolute path (launchd and systemd search a short fixed PATH of their own). Numbers and booleans are taken as text. On Windows the program is an `.exe` or `.com` (read as Windows reads a name: `run.bat.` is `run.bat`). |
+| `env` | `{}` | variables; names `^[A-Za-z_][A-Za-z0-9_]*$`. Kept in a file readable by the service's account only, not in the definition (see "Variables"). |
 | `wdir` | | an existing directory |
 | `user` | | a system service runs as this account. macOS, Linux: a user of the system. Windows: `LocalSystem` (default), `LocalService`, `NetworkService`. Another Windows account would need its password, which the node does not take. |
 | `system` | `true` | a system service, or a service of the user (`false`) |
 | `autoStart` | `true` | start it now, and at boot (system) or login (user) |
 | `restartOnFailure` | `true` | 0.1.x's option, with its meaning: `true` starts it again whenever it ends, `false` never |
 | `restart` | | `always`, `on-failure`, `never`; wins over `restartOnFailure` |
-| `replace` | `false` | register: replace a service of the same name |
+| `replace` | `false` | register: replace a service of the same name; if the new one fails, the old one is put back as it was |
+| `force` | `false` | let `unregister`, `start`, `stop`, `enable` and `replace` act on a service this node did not register |
 | `lines` | `50` | logs: 1 to 10000 |
 
 Everything is checked before anything on the system is touched, and every problem is said at
@@ -126,9 +132,9 @@ Command array is required
 | --- | --- |
 | `status` | `'running'`, `'stopped'`, `'failed'`, `'unknown'` (no such service). A plain string, as in 0.1.x: `fservice status` prints it. |
 | `health` | `{ healthy, status, pid, lastExitCode, timestamp, logs? }`; `logs` when it is not running |
-| `inspect` | `{ name, platform, configType, configPath, configContent, serviceLevel, timestamp }` (macOS also `loaded`; Windows also `serviceManager`, what `sc qc` says). `configContent` is `null` when the file is readable by its owner only and the caller is not. |
+| `inspect` | `{ name, platform, configType, configPath, configContent, serviceLevel, registeredBy, timestamp }`; `registeredBy` is `'@fnet/service'`, `'@fnet/service 0.1.x'` or `null` (not this node's). macOS also gives `loaded`; Windows `serviceManager` (what `sc qc` says). `configContent` is `null` when the caller may not read the file. |
 | `logs` | text: the last lines of stderr and stdout (macOS, Windows: the log files; Linux: the journal) |
-| `register` | `{ name, platform, system, registered: true, status, configPath, logs? }` |
+| `register` | `{ name, platform, system, registered: true, status, configPath, environmentPath?, logs? }` |
 | `unregister` | `{ name, platform, system, unregistered: true, configPath, logs }`; `logs` is the folder that is kept |
 | `start`, `stop` | `{ name, platform, system, status }`, after waiting up to a few seconds for the state |
 | `enable` | `{ name, platform, system, enabled: true }` |
@@ -155,18 +161,54 @@ without root, throws `SERVICE_NEEDS_ROOT` and says how to run it. Reading (`stat
 **A service of the user under sudo** is refused: the home and the uid would be root's, and the
 service would belong to root.
 
+## Only its own services
+
+`unregister`, `start`, `stop`, `enable` and `replace` act only on a service this node registered.
+`status`, `health`, `inspect` and `logs` read any. A service is this node's when:
+
+| | it carries | or it has the shape 0.1.x wrote |
+| --- | --- | --- |
+| macOS | `<!-- Written by @fnet/service` in the plist | a plist that begins with a line break and an indented XML declaration |
+| Linux | `# Written by @fnet/service` as the first line of the unit | exactly 0.1.x's lines: `[Unit]`, `Description=`, `After=network.target`, `[Service]`, `ExecStart=`, `Restart=always|no`, optional `User=`, `WorkingDirectory=`, `Environment=`, `[Install]`, `WantedBy=` |
+| Windows | a binPath that runs `fnet-service-host.exe` in its folder | a binPath ending with `<name>-wrapper.cmd` |
+
+Anything else (a service of the system such as `sshd`, a package's unit, a vendor's daemon, a
+symbolic link) throws `SERVICE_FOREIGN`, unless the call says `force: true`. An MCP client may be
+let to "stop" more easily than to "register"; this keeps a stop to what the node made.
+
+## Variables
+
+`launchctl print` shows a job's environment, and `systemctl show -p Environment` a unit's, to any
+user of the machine. So the variables are not in the plist or the unit:
+
+- **macOS:** a file `environment` (`KEY='value'` lines, single-quoted for the shell), 0600,
+  owned by the account the service runs as. It sits in
+  `/Library/Application Support/fnet-service/<name>/` or
+  `~/Library/Application Support/fnet-service/<name>/`. The plist runs
+  `/bin/sh -c 'set -a && . "$1" && set +a && shift && exec "$@"' fnet-service <file> <program> <args...>`.
+  The shell reads the file, then becomes the program: the same process, with the program's pid.
+- **Linux:** `/etc/fnet-service/<name>/environment` or
+  `$XDG_CONFIG_HOME/fnet-service/<name>/environment` (`KEY="value"`, with `\`, `"`, `$` and a
+  backquote escaped), 0600, named by `EnvironmentFile=`. systemd reads it itself before the
+  program runs.
+- **Windows:** in `service.json`, in a folder open to SYSTEM, the Administrators and the
+  service's account only.
+
+`register` gives `environmentPath`. A running program's environment can still be read by root
+and by its own account (`/proc/<pid>/environ`, `ps eww`), as for any process.
+
 ## How each platform does it, and why
 
 ### macOS: launchd
 
 | Action | Does |
 | --- | --- |
-| register | writes the plist (owner-only when it has `env`), `plutil -lint`; `autoStart`: enable when disabled, `launchctl bootstrap`; without: `launchctl disable`, not loaded |
+| register | refuses a plist that differs only by case; makes the log files (0600, owned by the account) and the variables file; writes the plist, `plutil -lint`; `autoStart`: enable when disabled, `launchctl bootstrap`; without: `launchctl disable`, not loaded |
 | start | enable when disabled, `bootstrap` when not loaded, `kickstart` when not running |
 | stop | `launchctl bootout`; a service that does not start by itself is disabled again |
 | status | `launchctl print <domain>/<name>`: 113 when not loaded; `state`, `pid`, `last exit code` |
 | unregister | `bootout`, remove the plist; the logs stay |
-| logs | the `StandardErrorPath` and `StandardOutPath` files of the plist |
+| logs | the `StandardErrorPath` and `StandardOutPath` files of the plist of the level asked, read without following a link |
 
 Why, each seen on macOS 27:
 
@@ -183,20 +225,25 @@ Why, each seen on macOS 27:
   after exit 0. `never` is `KeepAlive: false`.
 - Enabling is written only when the job is disabled: launchd keeps an override for every label
   it is told about, and there is no command that removes one.
+- **Log files are made before launchd opens them**, owned by the account and readable by it
+  only, in a folder that belongs to whoever registered (root for a daemon): the account cannot
+  put a link where a log goes.
+- `last exit code` is read as its leading number (`78: EX_CONFIG` is 78).
 
 ### Linux: systemd
 
 | Action | Does |
 | --- | --- |
-| register | refuses a name systemd already has a unit for (one of a package); writes the unit (owner-only with `env`), `daemon-reload`, checks `LoadState=loaded`; `autoStart`: `enable --now` |
+| register | refuses a name systemd already has a unit for (one of a package); writes the variables file and the unit, `daemon-reload`, checks `LoadState=loaded`; `autoStart`: `enable --now` |
 | start, stop, enable | `systemctl start`, `stop`, `enable` |
-| status | `systemctl show`: `LoadState`, `ActiveState`, `SubState` (`activating` + `auto-restart` is failed), `MainPID`, `ExecMainStatus` |
+| status | `systemctl show`: `LoadState`, `ActiveState`, `SubState`, `MainPID`, `ExecMainStatus`, `Result`. `activating` + `auto-restart` is failed after a failure, running after a clean end (`restart: always`). |
 | unregister | `disable --now`, remove the unit, `daemon-reload`, `reset-failed` |
 | logs | `journalctl [--user] -u <name>.service` |
 
 - **`ExecStart` is quoted by systemd's rules**, not a shell's: each word in `"..."` with `\` and `"`
-  escaped, `$` as `$$` (a variable otherwise), `%` as `%%` (a specifier otherwise). Each variable
-  is a line of its own: `Environment="KEY=value"`.
+  escaped, `$` as `$$` (a variable otherwise), `%` as `%%` (a specifier otherwise).
+- systemctl, journalctl and id are run from `/usr/bin`, `/bin`, `/usr/sbin` or `/sbin`, not found
+  on the PATH.
 - **Restart policies:** `always`, `on-failure` and `never` (`Restart=no`), with `RestartSec=2`.
 - **The user's manager** is found through `XDG_RUNTIME_DIR`; when it is not set, `/run/user/<uid>`
   is used if it exists.
@@ -211,8 +258,10 @@ So each service runs a small host, compiled at register time from C# source in t
 Nothing is downloaded. The host:
 
 - reads `service.json` beside it;
-- starts the program in a job object, so stopping the service ends the program and everything
-  it started;
+- puts itself in a job that ends everything in it when the host ends, even when the host is
+  killed, so nothing it starts outlives it;
+- gives each run of the program a job of its own, ended on stop and before a restart, so a
+  program and what it started end together;
 - appends its stdout and stderr to the log files;
 - applies the restart policy: after 2 s for `always`; for `on-failure` only after a non-zero
   exit; for `never` the service stops, carrying the program's exit code, so the status reads
@@ -220,24 +269,32 @@ Nothing is downloaded. The host:
 
 `sc failure` starts the host again if the host itself ends.
 
-- **Files:** `%ProgramData%\fnet-service\<name>\` holds `fnet-service-host.exe`,
-  `service.json` and `logs\`. The folder and its parent belong to the Administrators. SYSTEM
-  and the Administrators may change them; Users may read. A folder found where the service's
-  goes is removed first, since anyone could have put it there. `service.json` holds the
-  environment, so only SYSTEM, the Administrators and the service's account may read it.
+- **Files:** `%ProgramFiles%\fnet-service\<name>\` holds `fnet-service-host.exe`,
+  `service.json` (with the environment) and `logs\`.
+  - The folder is in Program Files, where a user can make nothing, so nothing can be put there
+    before a service is registered. (`%ProgramData%`, which 0.2.0's first draft used, lets any
+    user make a folder and own it.)
+  - The service's folder is open to SYSTEM and the Administrators, and readable by the
+    service's account. It is locked before `service.json` is written.
+  - The host is built as `fnet-service-host.exe.new` first, so a missing compiler leaves a
+    service that is there as it was.
 - **Arguments** are quoted by the rules of `CommandLineToArgvW`.
-- **A `.cmd` or `.bat` program is refused:** arguments cannot be passed to a batch file safely.
-  Name the `.exe`, or run `cmd.exe` yourself.
-- **Status** comes from `sc queryex`: 1060 when not there; `STATE`, `WIN32_EXIT_CODE`,
-  `SERVICE_EXIT_CODE`, `PID`.
+- **Only an `.exe` or `.com` program:** Windows runs a `.bat` or `.cmd` through cmd.exe, which
+  reads `&` and `|` in its arguments. Name the `.exe`, or run `cmd.exe` yourself.
+- **Status** comes from `sc queryex`: `STATE`, `WIN32_EXIT_CODE`, `SERVICE_EXIT_CODE`, `PID`.
+- **sc's errors** are read from its line `[SC] ... FAILED <code>:`, not from its exit code: on
+  windows-latest the exit code arrived cut to its low byte (1060, "does not exist", as 36).
+- **An administrator** is a process whose token has the high integrity level, read from
+  `whoami /groups`. `net session` would need the Server service.
 
 ## Where things are
 
 | | macOS | Linux | Windows |
 | --- | --- | --- | --- |
-| system | `/Library/LaunchDaemons/<name>.plist` | `/etc/systemd/system/<name>.service` | `%ProgramData%\fnet-service\<name>\` |
+| system | `/Library/LaunchDaemons/<name>.plist` | `/etc/systemd/system/<name>.service` | `%ProgramFiles%\fnet-service\<name>\` |
 | of the user | `~/Library/LaunchAgents/<name>.plist` | `$XDG_CONFIG_HOME/systemd/user/<name>.service` (`~/.config/...`) | |
-| logs | `/Library/Logs/fnet-service/<name>/` or `~/Library/Logs/fnet-service/<name>/` (`stdout.log`, `stderr.log`) | the journal | `...\<name>\logs\` (`stdout.log`, `stderr.log`, `host.log`) |
+| variables | `.../Application Support/fnet-service/<name>/environment` | `/etc/fnet-service/<name>/environment`, `$XDG_CONFIG_HOME/fnet-service/<name>/environment` | `service.json` |
+| logs | `/Library/Logs/fnet-service/<name>/` or `~/Library/Logs/fnet-service/<name>/` (`stdout.log`, `stderr.log`, 0600, the account's) | the journal | `...\<name>\logs\` (`stdout.log`, `stderr.log`, `host.log`), readable by administrators |
 
 The logs are kept when a service is unregistered: what a program wrote is the user's.
 
@@ -251,6 +308,7 @@ A `ServiceError`, with `code` (`ErrorCode` is exported) and a message that says 
 | `SERVICE_NEEDS_ROOT` | changing a system service without root (an administrator on Windows) |
 | `SERVICE_EXISTS` | register: that name is registered, or (Linux) systemd has a unit of that name; `replace: true` replaces a registered one |
 | `SERVICE_NOT_FOUND` | the service is not registered |
+| `SERVICE_FOREIGN` | the service was not registered by this node and the call would change it; `force: true` |
 | `SERVICE_COMMAND_FAILED` | the service manager refused; `details`: `command`, `exitCode`, `stdout`, `stderr` |
 | `SERVICE_UNSUPPORTED` | the platform; a service of the user on Windows; no `csc.exe` |
 
@@ -264,11 +322,22 @@ broke a program whose stdout is a protocol (an MCP server on stdio).
   carry a command.
 - **A checked name.** No `/`, no `..`, no spaces: a name cannot point outside its folder.
 - **No control characters.** A line break would start a new line of a unit file or a script.
-- **Owner-only files with `env`.** A variable is often a key.
-- **Windows** files can only be changed by SYSTEM and the Administrators. 0.1.x wrote its script
-  in the registering user's `%TEMP%`, where that user could change what the service ran.
+- **Variables in an owner-only file**, never in a definition that `launchctl print` or
+  `systemctl show` shows to everyone.
+- **Only its own services** are changed, unless `force: true`.
+- **Files are written and read without being led elsewhere.** A temporary file is made with
+  O_EXCL and its mode set before anything is in it, then renamed into place. Files are read
+  with O_NOFOLLOW.
+- **Windows** files are in Program Files and open to SYSTEM and the Administrators only. 0.1.x
+  wrote its script in the registering user's `%TEMP%`, where that user could change what the
+  service ran.
 - **No overwriting** of a service, or (Linux) of a unit that is not this node's, without
-  `replace`.
+  `replace`, and a failed replace puts the old one back.
+
+An independent review of the first draft (security and correctness) found, among others, the
+`%ProgramData%` folder that a user could make first, the variables shown by
+`launchctl print`/`systemctl show`, and actions that reached services of the system. All are
+fixed as above.
 
 ## From a flow, the terminal, an MCP client
 
@@ -339,13 +408,17 @@ log files.
 
 1. register with arguments and variables that a shell, XML or systemd would break; it runs;
    every argument, variable and the working directory arrive as written;
-2. stdout and stderr are in the logs; health and inspect; the file is owner-only;
+2. stdout and stderr are in the logs; health and inspect; the variables are not in the plist or
+   unit, and their file is 0600;
 3. a second register is refused; stop, and it stays stopped for 12 s; start; unregister, and
    the status is `unknown`;
 4. `autoStart: false` does not run until `start`, and stops on `stop`;
 5. `on-failure` starts a failing program again and does not start one that exits 0;
-6. bad names, a missing program and a line break are refused; unregistering what is not there
-   is `SERVICE_NOT_FOUND`.
+6. `replace: true` registers it again with the new command;
+7. a service of the test's name written by hand (as another tool would) is refused with
+   `SERVICE_FOREIGN`, and `inspect` says it is not this node's;
+8. bad names (a slash, a space, `NUL`, a trailing dot), a missing program and a line break are
+   refused; unregistering what is not there is `SERVICE_NOT_FOUND`.
 
 It passed on macOS 27 (this Mac, a service of the user) and in CI on macos-latest (user and
 root), ubuntu-latest (user with lingering, and root) and windows-latest (administrator).
