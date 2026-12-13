@@ -46,7 +46,7 @@ await service({ action: 'unregister', name: 'ai.example.worker', system: false }
 | `name` | | letters, digits, `.`, `_`, `-`, starting with a letter or a digit, not ending with `.`, not a Windows device name (`CON`, `NUL`, ...); reverse DNS on macOS (`ai.example.worker`) |
 | `description` | | register: one line |
 | `command` | | register: the program and its arguments. A program that is not a path is found on the PATH when it is registered. Each argument reaches it as written: there is no shell. On Windows the program is an `.exe` or `.com`. |
-| `env` | `{}` | environment variables. They are kept in a file of their own, readable by the service's account only, not in the definition: `launchctl print` and `systemctl show` show a definition's variables to any user. |
+| `env` | `{}` | environment variables, readable by the service's account only. A system service keeps them in a file of their own, not in its definition: `launchctl print` and `systemctl show` show a definition's variables to any user. |
 | `wdir` | | working directory |
 | `user` | | the account a system service runs as (Windows: `LocalSystem`, `LocalService`, `NetworkService`) |
 | `system` | `true` | a system service (root, or an administrator) or a service of the user (`false`, no root; not on Windows) |
@@ -63,7 +63,7 @@ await service({ action: 'unregister', name: 'ai.example.worker', system: false }
 | --- | --- | --- | --- |
 | system service | `/Library/LaunchDaemons/<name>.plist` | `/etc/systemd/system/<name>.service` | `%ProgramFiles%\fnet-service\<name>\` |
 | service of the user | `~/Library/LaunchAgents/<name>.plist` | `~/.config/systemd/user/<name>.service` | not supported |
-| variables | `.../Application Support/fnet-service/<name>/environment` | `/etc/fnet-service/<name>/environment` or `~/.config/fnet-service/<name>/environment` (`EnvironmentFile=`) | in `service.json` |
+| variables | in the plist of a service of the user (0600); `/Library/Application Support/fnet-service/<name>/environment` for a system service | `/etc/fnet-service/<name>/environment` or `~/.config/fnet-service/<name>/environment` (`EnvironmentFile=`) | in `service.json` |
 | logs | `/Library/Logs/fnet-service/<name>/` or `~/Library/Logs/fnet-service/<name>/` (readable by the account) | the journal (`journalctl -u <name>`) | `...\<name>\logs\` |
 
 On Windows a small service host is compiled for each service when it is registered, by the C#
@@ -101,6 +101,9 @@ try {
   undone by launchd, which starts a kept-alive job again.
 - **A service of the user on Linux** runs while the user is logged in, or always with
   lingering on (`sudo loginctl enable-linger <user>`).
+- **macOS announces a new service** ("… can run in the background") by the name of its
+  program. A system service with `env` starts through `/bin/dash`, so it is announced and listed
+  in Login Items as "dash".
 - **macOS privacy.** A service whose program or files are in `~/Desktop`, `~/Documents` or
   `~/Downloads` waits on a permission prompt, and looks `running` meanwhile. Keep what a
   service runs elsewhere (`~/.fnet/bin`, `/usr/local`, `/opt`).

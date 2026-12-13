@@ -16,9 +16,13 @@
  *               Readable for a system service without root.
  *   logs        the StandardOutPath and StandardErrorPath files the plist names
  *
- * Environment variables are not in the plist: `launchctl print` shows a job's environment to any
- * user. They are in a file of their own, readable by the service's account only, which /bin/sh
- * reads before it becomes the program (exec: the same process, the program's pid).
+ * Environment variables of a system service are not in its plist: `launchctl print system/...`
+ * shows a daemon's environment to any user of the Mac. They are in a file of their own, readable
+ * by the service's account only, which dash reads before it becomes the program (exec: the same
+ * process, the program's pid). macOS then shows the daemon as "dash" in Login Items.
+ * A service of a user keeps its variables in its plist, readable by the user only, and runs its
+ * program directly: its own domain (gui/<uid>) is the user's and root's, and Login Items and
+ * the notification of macOS name the program itself.
  *
  * queries: how does @fnet/service stop a launchd service · why does launchctl stop not stop it ·
  * where is the plist of a service · LaunchAgent or LaunchDaemon · environment of a launchd job
@@ -308,8 +312,12 @@ const install = async (config, owner) => {
   prepareLog(stderrPath, owner);
 
   let programArguments = config.command;
+  let environment;
   const variables = Object.entries(config.env);
-  if (variables.length > 0) {
+  if (variables.length > 0 && !system) {
+    environment = config.env;
+    fs.rmSync(place.support, { recursive: true, force: true });
+  } else if (variables.length > 0) {
     const kept = LAUNCHER_SHELL === '/bin/sh' ? variables.map(([key]) => key).filter((key) => BASH_KEEPS.includes(key)) : [];
     if (kept.length > 0) fail(ErrorCode.INVALID, `The shell that reads the variables of '${name}' keeps ${kept.join(', ')} for itself (this Mac has no /bin/dash). Name them differently.`);
     fs.mkdirSync(place.support, { recursive: true, mode: 0o755 });
@@ -328,8 +336,9 @@ const install = async (config, owner) => {
     stdoutPath,
     stderrPath,
     workingDirectory: config.wdir,
-    userName: system ? config.user : undefined
-  }));
+    userName: system ? config.user : undefined,
+    environment
+  }), { mode: environment ? 0o600 : 0o644 });
 
   const lint = await run(PLUTIL, ['-lint', place.plist]);
   if (lint.code !== 0) failedCommand(`Checking the plist of '${name}'`, lint);
@@ -417,7 +426,7 @@ export const manageService = async (register, config) => {
       registered: true,
       status,
       configPath: place.plist,
-      ...(Object.keys(config.env).length > 0 ? { environmentPath: place.environment } : {}),
+      ...(Object.keys(config.env).length > 0 ? { environmentPath: system ? place.environment : place.plist } : {}),
       logs: { stdout: files.stdoutPath, stderr: files.stderrPath }
     };
   }

@@ -127,7 +127,10 @@ async function main() {
   const inspect = await call({ action: 'inspect', name: main });
   check('inspect gives the file, and says it is ours', typeof inspect.configContent === 'string' && fs.existsSync(inspect.configPath) && inspect.registeredBy === '@fnet/service', inspect);
   if (os.platform() !== 'win32') {
-    check('the variables are not in the plist or the unit (launchctl print and systemctl show show those)', !inspect.configContent.includes('x<y') && !inspect.configContent.includes('x&lt;y'), inspect.configContent);
+    // A LaunchAgent keeps them in its plist (its domain is the user's); a daemon and a unit do not.
+    if (system || os.platform() !== 'darwin') {
+      check('the variables are not in the plist or the unit (launchctl print and systemctl show show those)', !inspect.configContent.includes('x<y') && !inspect.configContent.includes('x&lt;y'), inspect.configContent);
+    }
     const mode = fs.statSync(registered.environmentPath).mode & 0o777;
     check('the file of the variables is readable by its owner only (0600)', mode === 0o600, mode.toString(8));
   }

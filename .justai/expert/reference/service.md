@@ -178,15 +178,18 @@ let to "stop" more easily than to "register"; this keeps a stop to what the node
 
 ## Variables
 
-`launchctl print` shows a job's environment, and `systemctl show -p Environment` a unit's, to any
-user of the machine. So the variables are not in the plist or the unit:
+`launchctl print system/<name>` shows a daemon's environment, and `systemctl show -p Environment`
+a unit's, to any user of the machine. So:
 
-- **macOS:** a file `environment` (`KEY='value'` lines, single-quoted for the shell), 0600,
-  owned by the account the service runs as. It sits in
-  `/Library/Application Support/fnet-service/<name>/` or
-  `~/Library/Application Support/fnet-service/<name>/`. The plist runs
+- **macOS, a service of the user:** the variables are in the plist, which is then 0600, and the
+  program runs directly. The user's domain (`gui/<uid>`) is the user's and root's. macOS's Login
+  Items and its "can run in the background" notification then name the program itself.
+- **macOS, a system service:** the variables are not in the plist. They are in a file
+  `environment` (`KEY='value'` lines, single-quoted for the shell), 0600, owned by the account
+  the service runs as, in `/Library/Application Support/fnet-service/<name>/`. The plist runs
   `/bin/dash -c 'set -a && . "$1" && set +a && shift && exec "$@"' fnet-service <file> <program> <args...>`.
   The shell reads the file, then becomes the program: the same process, with the program's pid.
+  macOS's Login Items then show such a daemon as "dash".
   It is dash because macOS's `/bin/sh` is bash, which keeps `UID`, `EUID`, `PPID`,
   `SHELLOPTS`, `BASHOPTS` and `BASH_VERSINFO` read-only: a file that set one would stop before
   the program started. On a Mac without `/bin/dash`, `/bin/sh` is used and those names are
@@ -306,7 +309,7 @@ Nothing is downloaded. The host:
 | --- | --- | --- | --- |
 | system | `/Library/LaunchDaemons/<name>.plist` | `/etc/systemd/system/<name>.service` | `%ProgramFiles%\fnet-service\<name>\` |
 | of the user | `~/Library/LaunchAgents/<name>.plist` | `$XDG_CONFIG_HOME/systemd/user/<name>.service` (`~/.config/...`) | |
-| variables | `.../Application Support/fnet-service/<name>/environment` | `/etc/fnet-service/<name>/environment`, `$XDG_CONFIG_HOME/fnet-service/<name>/environment` | `service.json` |
+| variables | in the plist (of the user, 0600); `/Library/Application Support/fnet-service/<name>/environment` (system) | `/etc/fnet-service/<name>/environment`, `$XDG_CONFIG_HOME/fnet-service/<name>/environment` | `service.json` |
 | logs | `/Library/Logs/fnet-service/<name>/` or `~/Library/Logs/fnet-service/<name>/` (`stdout.log`, `stderr.log`, 0600, the account's) | the journal | `...\<name>\logs\` (`stdout.log`, `stderr.log`, `host.log`), readable by administrators |
 
 The logs are kept when a service is unregistered: what a program wrote is the user's.
@@ -411,6 +414,7 @@ log files.
 
 | You see | Because | Do |
 | --- | --- | --- |
+| a macOS notification "… can run in the background" at each register | macOS (Ventura and later) announces every new LaunchAgent and LaunchDaemon, by the name of its program, or of its signer | nothing to do; a system service with variables is announced as "dash" (see Variables) |
 | a macOS prompt "… would like to access files in your Desktop folder", and the service `running` but doing nothing | its program or files are under `~/Desktop`, `~/Documents` or `~/Downloads`, which macOS guards | keep what a service runs elsewhere (`~/.fnet/bin`, `/usr/local`, `/opt`) |
 | `SERVICE_NEEDS_ROOT` | a system service, without root | `sudo`, or `system: false` |
 | `… it would belong to root. Run it as the user, without sudo` | `system: false` under sudo | run as the user |
