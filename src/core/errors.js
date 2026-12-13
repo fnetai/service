@@ -17,6 +17,11 @@ export const ErrorCode = Object.freeze({
   EXISTS: 'SERVICE_EXISTS',
   /** The service named is not registered. */
   NOT_FOUND: 'SERVICE_NOT_FOUND',
+  /**
+   * The service is there, but this node did not write it (one of the system, of a package, of
+   * another tool), and the call would change it. force: true says it may.
+   */
+  FOREIGN: 'SERVICE_FOREIGN',
   /** The service manager of the system refused or failed (launchctl, systemctl, schtasks). */
   FAILED: 'SERVICE_COMMAND_FAILED',
   /** The platform, or the action on it, is not supported. */

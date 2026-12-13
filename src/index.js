@@ -38,6 +38,7 @@ export const ServiceStatus = {
  * @property {boolean} [restartOnFailure=true] - Start it again whenever it ends (false: never)
  * @property {'always' | 'on-failure' | 'never'} [restart] - When to start it again; overrides restartOnFailure
  * @property {boolean} [replace=false] - register: replace a service of the same name
+ * @property {boolean} [force=false] - act on a service this node did not register
  * @property {number} [lines=50] - logs: how many lines
  */
 
@@ -86,10 +87,10 @@ export default async (input) => {
     case 'unregister':
       return platform.manageService(false, config);
     case 'start':
-      return platform.startStopService(true, name, system);
+      return platform.startStopService(true, name, system, config);
     case 'stop':
-      return platform.startStopService(false, name, system);
+      return platform.startStopService(false, name, system, config);
     case 'enable':
-      return platform.enableService(name, system);
+      return platform.enableService(name, system, config);
   }
 };

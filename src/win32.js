@@ -2,10 +2,12 @@
  * Windows: the service control manager.
  *
  * A service is a Windows service run by a small host (win32/host.js) compiled for it when it is
- * registered. Its files are in %ProgramData%\fnet-service\<name>: the host, service.json (what
- * to run), and logs\ (stdout.log, stderr.log, host.log). The folder belongs to the
- * Administrators, and only SYSTEM and the Administrators may write to it: what a service runs
- * as SYSTEM cannot be changed by a user.
+ * registered. Its files are in %ProgramFiles%\fnet-service\<name>: the host, service.json (what
+ * to run, with its environment), and logs\ (stdout.log, stderr.log, host.log). Program Files is
+ * where a user can make nothing, so nobody can put a folder there before a service is
+ * registered; the service's folder is open to SYSTEM and the Administrators only (and the
+ * account the service runs as may read it): what a service runs cannot be changed by a user,
+ * and its environment cannot be read by one.
  *
  * Only system services: a Windows service belongs to the machine and needs an administrator.
  * A service of a user (system: false) is refused on Windows for now.
@@ -27,6 +29,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { ErrorCode, fail, failedCommand } from './core/errors.js';
 import { run, sleep } from './core/run.js';
+import { tailFile } from './core/files.js';
 import { HOST_SOURCE, HOST_VERSION } from './win32/host.js';
 
 export const ServiceStatus = {
@@ -56,7 +59,7 @@ const ACCOUNTS = {
   networkservice: { obj: 'NT AUTHORITY\\NetworkService', sid: SID.NETWORK_SERVICE }
 };
 
-const base = () => path.join(process.env.ProgramData || 'C:\\ProgramData', 'fnet-service');
+const base = () => path.join(process.env.ProgramW6432 || process.env.ProgramFiles || 'C:\\Program Files', 'fnet-service');
 const where = (name) => {
   const dir = path.join(base(), name);
   return {
@@ -88,7 +91,14 @@ export const quoteArgument = (argument) => {
   return `${quoted}${'\\'.repeat(backslashes * 2)}"`;
 };
 
-const isAdministrator = async () => (await run(tool('net.exe'), ['session'])).code === 0;
+/**
+ * Whether the process runs elevated: its token has the high (or system) integrity level. Read
+ * from whoami, which needs no service to be running (net session needs the Server service).
+ */
+const isAdministrator = async () => {
+  const result = await run(tool('whoami.exe'), ['/groups', '/fo', 'csv', '/nh']);
+  return result.code === 0 && /S-1-16-(12288|16384)/.test(result.stdout);
+};
 
 const mayChange = async (name, system, action) => {
   if (!system) {
@@ -102,7 +112,7 @@ const mayChange = async (name, system, action) => {
 /** What sc queryex says of the service, or null when it is not there. */
 const describe = async (name) => {
   const result = await run(SC(), ['queryex', name]);
-  if (result.code === DOES_NOT_EXIST || /\b1060\b/.test(result.stdout)) return null;
+  if (result.code === DOES_NOT_EXIST) return null;
   if (result.code !== 0) failedCommand(`Reading the service '${name}'`, result);
   const number = (key) => {
     const match = result.stdout.match(new RegExp(`^\\s*${key}\\s*:\\s*(\\d+)`, 'm'));
@@ -116,6 +126,35 @@ const describe = async (name) => {
   };
 };
 
+/** What sc qc says of the service: its program and how it starts, or null when it is not there. */
+const configuration = async (name) => {
+  const qc = await run(SC(), ['qc', name]);
+  if (qc.code !== 0) return null;
+  const field = (key) => qc.stdout.match(new RegExp(`^\\s*${key}\\s*:\\s*(.*)$`, 'm'))?.[1]?.trim() ?? '';
+  return {
+    binPath: field('BINARY_PATH_NAME'),
+    startType: Number.parseInt(field('START_TYPE'), 10),
+    account: field('SERVICE_START_NAME'),
+    text: qc.stdout
+  };
+};
+
+/** Whose service it is: 'ours' (it runs our host), 'legacy' (0.1.x's wrapper), 'foreign', null. */
+const ownership = async (name) => {
+  const service = await configuration(name);
+  if (!service) return null;
+  const binPath = service.binPath.toLowerCase();
+  if (binPath.includes(where(name).host.toLowerCase())) return 'ours';
+  if (binPath.replace(/"/g, '').endsWith(`${name}-wrapper.cmd`.toLowerCase())) return 'legacy';
+  return 'foreign';
+};
+
+const mayTouch = async (name, config, action) => {
+  if ((await ownership(name)) === 'foreign' && !config.force) {
+    fail(ErrorCode.FOREIGN, `The service '${name}' was not registered by @fnet/service, so ${action} leaves it alone. Say force: true to ${action} it anyway.`);
+  }
+};
+
 const statusOf = (service) => {
   if (!service) return ServiceStatus.UNKNOWN;
   if (service.state === 4 || service.state === 2) return ServiceStatus.RUNNING;
@@ -126,20 +165,13 @@ const statusOf = (service) => {
 /** Gives the status of a service: running, stopped, failed, or unknown when it is not there. */
 export const getServiceStatus = async (name) => statusOf(await describe(name));
 
-const tail = (file, lines) => {
-  try {
-    return fs.readFileSync(file, 'utf8').split(/\r?\n/).filter((line, index, all) => line !== '' || index < all.length - 1).slice(-lines).join('\n');
-  } catch {
-    return null;
-  }
-};
 
 /** The last lines of what the service wrote, and of what its host said. */
 export const getServiceLogs = async (name, lines = 50) => {
   const { logs } = where(name);
   const parts = [];
   for (const [label, file] of [['stderr', 'stderr.log'], ['stdout', 'stdout.log'], ['host', 'host.log']]) {
-    const text = tail(path.join(logs, file), lines);
+    const text = tailFile(path.join(logs, file), lines);
     if (text) parts.push(`--- ${label} (${path.join(logs, file)}) ---\n${text}`);
   }
   return parts.length > 0 ? parts.join('\n') : 'No logs found.';
@@ -181,6 +213,7 @@ export const inspectServiceConfig = async (name) => {
     configContent,
     serviceManager: qc.stdout,
     serviceLevel: 'system',
+    registeredBy: { ours: '@fnet/service', legacy: '@fnet/service 0.1.x', foreign: null }[await ownership(name)],
     timestamp: new Date().toISOString()
   };
 };
@@ -190,13 +223,17 @@ const icacls = async (target, args) => {
   if (result.code !== 0) failedCommand(`Setting the permissions of ${target}`, result);
 };
 
-/** A folder owned by the Administrators that only SYSTEM and the Administrators may change. */
-const lockDown = async (dir) => {
+/**
+ * The folder of a service: open to SYSTEM and the Administrators, readable by the account the
+ * service runs as, and closed to every other user (it holds the environment). It is made in a
+ * folder no user can write to, so nothing can be there before it.
+ */
+const lockDown = async (dir, account) => {
   fs.mkdirSync(dir, { recursive: true });
-  await icacls(dir, ['/setowner', SID.ADMINISTRATORS, '/t', '/c', '/q']);
   await icacls(dir, [
     '/inheritance:r', '/q',
-    '/grant:r', `${SID.SYSTEM}:(OI)(CI)F`, `${SID.ADMINISTRATORS}:(OI)(CI)F`, `${SID.USERS}:(OI)(CI)RX`
+    '/grant:r', `${SID.SYSTEM}:(OI)(CI)F`, `${SID.ADMINISTRATORS}:(OI)(CI)F`,
+    ...(account.sid ? [`${account.sid}:(OI)(CI)RX`] : [])
   ]);
 };
 
@@ -246,30 +283,25 @@ export const manageService = async (register, config) => {
   await mayChange(name, system, register ? 'register' : 'unregister');
 
   if (register) {
-    if (await describe(name)) {
-      if (!config.replace) {
-        fail(ErrorCode.EXISTS, `The service '${name}' is already registered. Unregister it first, or register with replace: true.`);
-      }
-      await manageService(false, { name, system });
-    }
-
     const account = config.user ? ACCOUNTS[config.user.toLowerCase().replace(/^nt authority\\/, '')] : ACCOUNTS.localsystem;
     if (!account) {
       fail(ErrorCode.INVALID, `A Windows service of '${name}' can run as LocalSystem (the default), LocalService or NetworkService; another account needs its password, which this node does not take.`);
     }
-    if (/\.(cmd|bat)$/i.test(config.command[0])) {
-      fail(ErrorCode.INVALID, `The program of '${name}' is a batch file (${config.command[0]}). Arguments cannot be passed to a batch file safely; name the program it runs (an .exe), or run cmd.exe yourself.`);
-    }
 
-    // A folder left where the service's folder goes is not trusted: it may have been put there.
-    await lockDown(base());
-    fs.rmSync(place.dir, { recursive: true, force: true });
-    await lockDown(place.dir);
+    const existing = await configuration(name);
+    if (existing && !config.replace) {
+      fail(ErrorCode.EXISTS, `The service '${name}' is already registered. Unregister it first, or register with replace: true.`);
+    }
+    if (existing) await mayTouch(name, config, 'replace');
+
+    // The host is built first, beside the files it will replace: a missing compiler or a failed
+    // build leaves a service that is there as it was.
+    await lockDown(place.dir, account);
     fs.mkdirSync(place.logs, { recursive: true });
     if (account.sid) await icacls(place.logs, ['/grant', `${account.sid}:(OI)(CI)M`, '/q']);
-
-    await compileHost(place.dir, place.host);
-    fs.writeFileSync(place.config, JSON.stringify({
+    const staged = `${place.host}.new`;
+    await compileHost(place.dir, staged);
+    const json = JSON.stringify({
       written: `@fnet/service, host version ${HOST_VERSION}`,
       name,
       description: config.description,
@@ -282,15 +314,23 @@ export const manageService = async (register, config) => {
       stdout: path.join(place.logs, 'stdout.log'),
       stderr: path.join(place.logs, 'stderr.log'),
       hostLog: path.join(place.logs, 'host.log')
-    }, null, 2), 'utf8');
-    // service.json holds the environment: readable by SYSTEM, the Administrators and the
-    // account the service runs as, not by every user as the rest of the folder is.
-    await icacls(place.config, [
-      '/inheritance:r', '/q',
-      '/grant:r', `${SID.SYSTEM}:F`, `${SID.ADMINISTRATORS}:F`, ...(account.sid ? [`${account.sid}:R`] : [])
-    ]);
+    }, null, 2);
+
+    let previous = null;
+    if (existing) {
+      const state = await describe(name);
+      previous = { ...existing, running: state?.state === 4 };
+      if (previous.running) {
+        await run(SC(), ['stop', name]);
+        await waitForState(name, [1]);
+      }
+      await sc(`Deleting the service '${name}'`, ['delete', name], [1072]);
+      for (const file of [place.host, place.config]) if (fs.existsSync(file)) fs.renameSync(file, `${file}.previous`);
+    }
 
     try {
+      fs.renameSync(staged, place.host);
+      fs.writeFileSync(place.config, json, 'utf8');
       await sc(`Creating the service '${name}'`, [
         'create', name,
         'binPath=', `${quoteArgument(place.host)} ${quoteArgument(place.config)}`,
@@ -308,9 +348,22 @@ export const manageService = async (register, config) => {
       }
     } catch (error) {
       await run(SC(), ['delete', name]);
-      fs.rmSync(place.dir, { recursive: true, force: true });
+      fs.rmSync(staged, { force: true });
+      fs.rmSync(place.host, { force: true });
+      fs.rmSync(place.config, { force: true });
+      if (previous) {
+        for (const file of [place.host, place.config]) if (fs.existsSync(`${file}.previous`)) fs.renameSync(`${file}.previous`, file);
+        await run(SC(), [
+          'create', name, 'binPath=', previous.binPath,
+          'start=', previous.startType === 2 ? 'auto' : previous.startType === 4 ? 'disabled' : 'demand',
+          ...(previous.account ? ['obj=', previous.account] : []),
+          'DisplayName=', name
+        ]);
+        if (previous.running) await run(SC(), ['start', name]);
+      }
       throw error;
     }
+    for (const file of [place.host, place.config]) fs.rmSync(`${file}.previous`, { force: true });
 
     const service = config.autoStart ? await waitForState(name, [4, 1], 10_000) : await describe(name);
     return {
@@ -326,6 +379,7 @@ export const manageService = async (register, config) => {
 
   const service = await describe(name);
   if (!service) fail(ErrorCode.NOT_FOUND, `The service '${name}' is not registered.`);
+  await mayTouch(name, config, 'unregister');
   if (service.state !== 1) {
     await run(SC(), ['stop', name]);
     await waitForState(name, [1]);
@@ -346,10 +400,11 @@ export const manageService = async (register, config) => {
 };
 
 /** Starts or stops a registered service, and waits for it. */
-export const startStopService = async (start, name, system = true) => {
+export const startStopService = async (start, name, system = true, config = {}) => {
   await mayChange(name, system, start ? 'start' : 'stop');
   const service = await describe(name);
   if (!service) fail(ErrorCode.NOT_FOUND, `The service '${name}' is not registered.`);
+  await mayTouch(name, config, start ? 'start' : 'stop');
   if (start && service.state !== 4) {
     await sc(`Starting the service '${name}'`, ['start', name], [1056]);
     await waitForState(name, [4, 1]);
@@ -362,9 +417,10 @@ export const startStopService = async (start, name, system = true) => {
 };
 
 /** Lets the service start when Windows starts. */
-export const enableService = async (name, system = true) => {
+export const enableService = async (name, system = true, config = {}) => {
   await mayChange(name, system, 'enable');
   if (!(await describe(name))) fail(ErrorCode.NOT_FOUND, `The service '${name}' is not registered.`);
+  await mayTouch(name, config, 'enable');
   await sc(`Enabling the service '${name}'`, ['config', name, 'start=', 'auto']);
   return { name, platform: 'win32', system: true, enabled: true };
 };

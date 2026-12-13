@@ -6,9 +6,11 @@
  * is compiled when the service is registered, by the C# compiler of the .NET Framework that
  * Windows 10, 11 and Server carry (csc.exe). No program is downloaded: what runs is this source.
  *
- * The host reads service.json beside it, starts the program in a job object (stopping the
- * service ends the program and everything it started), writes its stdout and stderr to the log
- * files, and starts it again by the restart policy:
+ * The host reads service.json beside it and runs the program by it. The host puts itself in a
+ * job that ends everything in it when the host ends, so nothing it starts outlives it, even when
+ * it is killed. Each run of the program gets a job of its own, ended on stop and before a
+ * restart, so a program and what it started end together. Its stdout and stderr go to the log
+ * files, and it is started again by the restart policy:
  *   always      again whenever it ends, after 2 s
  *   on-failure  again when it ends with an exit code other than 0; the service stops when it
  *               exits 0
@@ -19,7 +21,7 @@
  * service host compiled
  */
 
-export const HOST_VERSION = 1;
+export const HOST_VERSION = 2;
 
 export const HOST_SOURCE = String.raw`
 // Written by @fnet/service (host version ${HOST_VERSION}). Compiled at register time.
@@ -66,11 +68,17 @@ public class FnetServiceHost : ServiceBase
     }
     const uint KILL_ON_JOB_CLOSE = 0x2000;
 
+    [DllImport("kernel32.dll")]
+    static extern bool CloseHandle(IntPtr handle);
+
     string program, arguments, workingDirectory, restart, stdoutPath, stderrPath, hostLog;
     Dictionary<string, object> environment;
-    IntPtr job;
+    // The host's own job: nothing it starts outlives it, even when the host is killed.
+    static IntPtr hostJob = IntPtr.Zero;
+    // The job of the program being run: stopping or restarting ends it and what it started.
+    IntPtr childJob = IntPtr.Zero;
     Process child;
-    volatile bool stopping;
+    bool stopping;
     readonly object gate = new object();
 
     public FnetServiceHost(string configPath)
@@ -107,13 +115,28 @@ public class FnetServiceHost : ServiceBase
         catch { }
     }
 
-    protected override void OnStart(string[] args)
+    static IntPtr KillOnCloseJob()
     {
-        job = CreateJobObject(IntPtr.Zero, null);
+        IntPtr job = CreateJobObject(IntPtr.Zero, null);
+        if (job == IntPtr.Zero) return IntPtr.Zero;
         var info = new ExtendedLimit();
         info.Basic.LimitFlags = KILL_ON_JOB_CLOSE;
-        SetInformationJobObject(job, 9, ref info, (uint)Marshal.SizeOf(typeof(ExtendedLimit)));
+        if (!SetInformationJobObject(job, 9, ref info, (uint)Marshal.SizeOf(typeof(ExtendedLimit)))) { CloseHandle(job); return IntPtr.Zero; }
+        return job;
+    }
+
+    protected override void OnStart(string[] args)
+    {
+        if (hostJob == IntPtr.Zero) Log("could not put the host in a job (error " + Marshal.GetLastWin32Error() + "): a program it starts may outlive it");
         Launch();
+    }
+
+    void EndChildJob()
+    {
+        if (childJob == IntPtr.Zero) return;
+        TerminateJobObject(childJob, 0);
+        CloseHandle(childJob);
+        childJob = IntPtr.Zero;
     }
 
     void Launch()
@@ -121,6 +144,7 @@ public class FnetServiceHost : ServiceBase
         lock (gate)
         {
             if (stopping) return;
+            EndChildJob();
             var info = new ProcessStartInfo(program, arguments);
             info.UseShellExecute = false;
             info.CreateNoWindow = true;
@@ -137,7 +161,9 @@ public class FnetServiceHost : ServiceBase
             child.ErrorDataReceived += (s, e) => Append(stderrPath, e.Data);
             child.Exited += OnExited;
             child.Start();
-            AssignProcessToJobObject(job, child.Handle);
+            childJob = KillOnCloseJob();
+            if (childJob == IntPtr.Zero || !AssignProcessToJobObject(childJob, child.Handle))
+                Log("could not put pid " + child.Id + " in a job (error " + Marshal.GetLastWin32Error() + "): stopping ends the program, and what it started ends with the host");
             child.BeginOutputReadLine();
             child.BeginErrorReadLine();
             Log("started " + program + " pid=" + child.Id);
@@ -150,7 +176,7 @@ public class FnetServiceHost : ServiceBase
         process.WaitForExit();
         int code = process.ExitCode;
         Log("exited code=" + code);
-        if (stopping) return;
+        lock (gate) { if (stopping) return; }
         bool again = restart == "always" || (restart == "on-failure" && code != 0);
         if (again)
         {
@@ -164,9 +190,14 @@ public class FnetServiceHost : ServiceBase
 
     protected override void OnStop()
     {
-        stopping = true;
-        try { if (job != IntPtr.Zero) TerminateJobObject(job, 0); } catch { }
-        try { if (child != null && !child.HasExited) child.WaitForExit(10000); } catch { }
+        Process running;
+        lock (gate)
+        {
+            stopping = true;
+            running = child;
+            EndChildJob();
+        }
+        try { if (running != null && !running.HasExited) { running.Kill(); running.WaitForExit(10000); } } catch { }
         Log("stopped");
     }
 
@@ -174,6 +205,8 @@ public class FnetServiceHost : ServiceBase
 
     public static void Main(string[] args)
     {
+        hostJob = KillOnCloseJob();
+        if (hostJob != IntPtr.Zero && !AssignProcessToJobObject(hostJob, Process.GetCurrentProcess().Handle)) { CloseHandle(hostJob); hostJob = IntPtr.Zero; }
         string configPath = args.Length > 0 ? args[0] : Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "service.json");
         ServiceBase.Run(new FnetServiceHost(configPath));
     }

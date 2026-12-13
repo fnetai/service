@@ -5,10 +5,10 @@
  * service of a user is a LaunchAgent (~/Library/LaunchAgents, the gui/<uid> domain of that user).
  *
  * How the actions map, each tried on macOS 27:
- *   register    write the plist; autoStart: enable and bootstrap (RunAtLoad starts it), else
- *               disable, and do not load it. A loaded job with KeepAlive starts at once whatever
- *               RunAtLoad says, so not loading it is the only way it does not run.
- *   start       enable, bootstrap when not loaded, kickstart when not running
+ *   register    write the plist; autoStart: enable when disabled, and bootstrap (RunAtLoad
+ *               starts it), else disable, and do not load it. A loaded job with KeepAlive starts
+ *               at once whatever RunAtLoad says, so not loading it is the only way it does not run.
+ *   start       enable when disabled, bootstrap when not loaded, kickstart when not running
  *   stop        bootout. `launchctl stop` and `launchctl kill` end the process, and launchd
  *               starts it again (KeepAlive); only unloading stops it. A service that does not
  *               start by itself is disabled again, so the next login does not load it.
@@ -16,8 +16,12 @@
  *               Readable for a system service without root.
  *   logs        the StandardOutPath and StandardErrorPath files the plist names
  *
+ * Environment variables are not in the plist: `launchctl print` shows a job's environment to any
+ * user. They are in a file of their own, readable by the service's account only, which /bin/sh
+ * reads before it becomes the program (exec: the same process, the program's pid).
+ *
  * queries: how does @fnet/service stop a launchd service · why does launchctl stop not stop it ·
- * where is the plist of a service · LaunchAgent or LaunchDaemon
+ * where is the plist of a service · LaunchAgent or LaunchDaemon · environment of a launchd job
  */
 
 import fs from 'node:fs';
@@ -25,6 +29,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { ErrorCode, fail, failedCommand } from './core/errors.js';
 import { run, isRoot, sleep } from './core/run.js';
+import { readFileSafely, shellQuote, tailFile, writeFileSafely } from './core/files.js';
 import { renderPlist } from './darwin/plist.js';
 
 export const ServiceStatus = {
@@ -37,13 +42,20 @@ export const ServiceStatus = {
 const LAUNCHCTL = '/bin/launchctl';
 const PLUTIL = '/usr/bin/plutil';
 const NOT_LOADED = 113;
+const MARK = '<!-- Written by @fnet/service';
+
+/** Reads the environment file given as $1, then becomes the program given after it. */
+const ENV_LAUNCHER = 'set -a && . "$1" && set +a && shift && exec "$@"';
 
 const where = (name, system) => {
   const home = os.homedir();
+  const support = system ? '/Library/Application Support/fnet-service' : path.join(home, 'Library/Application Support/fnet-service');
   return {
     domain: system ? 'system' : `gui/${os.userInfo().uid}`,
     plist: system ? `/Library/LaunchDaemons/${name}.plist` : path.join(home, 'Library/LaunchAgents', `${name}.plist`),
-    logs: system ? path.join('/Library/Logs/fnet-service', name) : path.join(home, 'Library/Logs/fnet-service', name)
+    logs: system ? path.join('/Library/Logs/fnet-service', name) : path.join(home, 'Library/Logs/fnet-service', name),
+    support: path.join(support, name),
+    environment: path.join(support, name, 'environment')
   };
 };
 
@@ -69,9 +81,31 @@ const mayChange = (name, system, action) => {
   }
 };
 
+/**
+ * Whose plist it is: 'ours' (it carries the mark), 'legacy' (written by @fnet/service 0.1.x,
+ * which began with a line break and indented its XML declaration), 'foreign', or null when there
+ * is none.
+ */
+const ownership = (name, system) => {
+  const text = readFileSafely(where(name, system).plist);
+  if (text === null) return fs.existsSync(where(name, system).plist) ? 'foreign' : null;
+  if (text.includes(MARK)) return 'ours';
+  if (/^\n[ \t]+<\?xml /.test(text)) return 'legacy';
+  return 'foreign';
+};
+
+const mayTouch = (name, system, config, action) => {
+  if (ownership(name, system) === 'foreign' && !config.force) {
+    fail(
+      ErrorCode.FOREIGN,
+      `The service '${name}' was not registered by @fnet/service (${where(name, system).plist}), so ${action} leaves it alone. Say force: true to ${action} it anyway.`
+    );
+  }
+};
+
 /** The plist, read as JSON, or null. */
 const readPlist = async (file) => {
-  if (!fs.existsSync(file)) return null;
+  if (readFileSafely(file) === null) return null;
   const result = await run(PLUTIL, ['-convert', 'json', '-o', '-', file]);
   if (result.code !== 0) return null;
   try {
@@ -88,12 +122,12 @@ const describe = async (name, system) => {
   // The job's own fields are indented with one tab; nested blocks with more.
   const field = (key) => result.stdout.match(new RegExp(`^\\t${key} = (.*)$`, 'm'))?.[1]?.trim();
   const pid = Number.parseInt(field('pid') ?? '', 10);
-  const exit = field('last exit code');
-  const lastExitCode = exit && /^-?\d+$/.test(exit) ? Number(exit) : null;
+  // "3", or on some versions "78: EX_CONFIG"; "(never exited)" when it has not ended.
+  const exit = field('last exit code')?.match(/^(-?\d+)/)?.[1];
   return {
     state: field('state') ?? 'unknown',
     pid: Number.isInteger(pid) ? pid : null,
-    lastExitCode,
+    lastExitCode: exit !== undefined ? Number(exit) : null,
     signal: field('last terminating signal') ?? null
   };
 };
@@ -128,30 +162,22 @@ export const getServiceStatus = async (name, system = true) => {
   return statusOf(loaded, fs.existsSync(where(name, system).plist));
 };
 
-const tail = (file, lines) => {
-  try {
-    const text = fs.readFileSync(file, 'utf8');
-    return text.split('\n').filter((line, index, all) => line !== '' || index < all.length - 1).slice(-lines).join('\n');
-  } catch {
-    return null;
-  }
-};
-
 /**
  * The last lines of what the service wrote: its stdout and stderr files. A plist written by
- * 0.1.x names no files; then the unified log of the program is read, as 0.1.x did.
+ * 0.1.x names no files; then the unified log of the program is read, as 0.1.x did. Only the
+ * plist of the level asked for is read, and log files are read without following a link.
  */
 export const getServiceLogs = async (name, lines = 50, system = true) => {
-  const plist = (await readPlist(where(name, system).plist)) ?? (await readPlist(where(name, !system).plist));
+  const plist = await readPlist(where(name, system).plist);
   const parts = [];
   const out = plist?.StandardOutPath;
   const err = plist?.StandardErrorPath;
   if (err) {
-    const text = tail(err, lines);
+    const text = tailFile(err, lines);
     if (text) parts.push(`--- stderr (${err}) ---\n${text}`);
   }
   if (out && out !== err) {
-    const text = tail(out, lines);
+    const text = tailFile(out, lines);
     if (text) parts.push(`--- stdout (${out}) ---\n${text}`);
   }
   if (parts.length > 0) return parts.join('\n');
@@ -185,35 +211,25 @@ export const checkServiceHealth = async (name, system = true) => {
   return result;
 };
 
-/** The plist of the service, where it is, and whether launchd has it loaded. */
+/** The plist of the service, where it is, whether launchd has it loaded, and whose it is. */
 export const inspectServiceConfig = async (name, system = true) => {
   for (const level of [system, !system]) {
     const file = where(name, level).plist;
     if (!fs.existsSync(file)) continue;
     const loaded = await describe(name, level);
-    let configContent = null;
-    try {
-      configContent = fs.readFileSync(file, 'utf8');
-    } catch {
-      // Readable by its owner only (it holds environment variables).
-    }
     return {
       name,
       platform: 'darwin',
       configType: level ? 'macOS LaunchDaemon (System)' : 'macOS LaunchAgent (User)',
       configPath: file,
-      configContent,
+      configContent: readFileSafely(file),
       serviceLevel: level ? 'system' : 'user',
       loaded: Boolean(loaded),
+      registeredBy: { ours: '@fnet/service', legacy: '@fnet/service 0.1.x', foreign: null }[ownership(name, level)],
       timestamp: new Date().toISOString()
     };
   }
   fail(ErrorCode.NOT_FOUND, `Service configuration for "${name}" not found in standard locations.`);
-};
-
-const ensureDirectory = (dir, owner) => {
-  fs.mkdirSync(dir, { recursive: true, mode: 0o755 });
-  if (owner) fs.chownSync(dir, owner.uid, owner.gid);
 };
 
 const accountOf = async (user) => {
@@ -224,20 +240,39 @@ const accountOf = async (user) => {
 };
 
 /**
- * A plist with environment variables is readable by its owner only: a variable is often a key,
- * and a LaunchAgent's folder is readable by every user of the Mac.
+ * A log file made before launchd opens it: owned by the account the service runs as, readable
+ * by it only, in a folder that account cannot change (it cannot put a link where the file goes).
  */
-const writeAtomically = (file, content, secret) => {
-  const temporary = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(temporary, content, { mode: secret ? 0o600 : 0o644 });
-  fs.chmodSync(temporary, secret ? 0o600 : 0o644);
-  fs.renameSync(temporary, file);
+const prepareLog = (file, owner) => {
+  const fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND | fs.constants.O_NOFOLLOW, 0o600);
+  try {
+    fs.fchmodSync(fd, 0o600);
+    if (owner) fs.fchownSync(fd, owner.uid, owner.gid);
+  } finally {
+    fs.closeSync(fd);
+  }
+};
+
+/** A plist written by 0.1.x, or another file of the same name, differs only by case. */
+const caseTwin = (file) => {
+  try {
+    const base = path.basename(file).toLowerCase();
+    return fs.readdirSync(path.dirname(file)).find((entry) => entry.toLowerCase() === base && entry !== path.basename(file)) ?? null;
+  } catch {
+    return null;
+  }
 };
 
 const bootstrap = async (name, system) => {
   const { domain, plist } = where(name, system);
   const result = await run(LAUNCHCTL, ['bootstrap', domain, plist]);
   if (result.code !== 0 && !(await describe(name, system))) failedCommand(`Loading the service '${name}'`, result);
+};
+
+const bootout = async (name, system, doing) => {
+  if (!(await describe(name, system))) return;
+  const result = await run(LAUNCHCTL, ['bootout', target(name, system)]);
+  if (result.code !== 0 && (await describe(name, system))) failedCommand(`${doing} the service '${name}'`, result);
 };
 
 const waitFor = async (name, system, done, ms = 3000) => {
@@ -250,9 +285,65 @@ const waitFor = async (name, system, done, ms = 3000) => {
   return status;
 };
 
+/** Writes the files of a service and loads it as the configuration says. */
+const install = async (config) => {
+  const { name, system } = config;
+  const place = where(name, system);
+  const owner = system && config.user ? await accountOf(config.user) : null;
+
+  fs.mkdirSync(path.dirname(place.plist), { recursive: true });
+  // The log folder belongs to whoever registers (root for a daemon); the files to the account.
+  fs.mkdirSync(place.logs, { recursive: true, mode: 0o755 });
+  const stdoutPath = path.join(place.logs, 'stdout.log');
+  const stderrPath = path.join(place.logs, 'stderr.log');
+  prepareLog(stdoutPath, owner);
+  prepareLog(stderrPath, owner);
+
+  let programArguments = config.command;
+  const variables = Object.entries(config.env);
+  if (variables.length > 0) {
+    fs.mkdirSync(place.support, { recursive: true, mode: 0o755 });
+    writeFileSafely(place.environment, `${variables.map(([key, value]) => `${key}=${shellQuote(value)}`).join('\n')}\n`, { mode: 0o600, owner });
+    programArguments = ['/bin/sh', '-c', ENV_LAUNCHER, 'fnet-service', place.environment, ...config.command];
+  } else {
+    fs.rmSync(place.support, { recursive: true, force: true });
+  }
+
+  writeFileSafely(place.plist, renderPlist({
+    label: name,
+    description: config.description,
+    programArguments,
+    runAtLoad: config.autoStart,
+    restart: config.restart,
+    stdoutPath,
+    stderrPath,
+    workingDirectory: config.wdir,
+    userName: system ? config.user : undefined
+  }));
+
+  const lint = await run(PLUTIL, ['-lint', place.plist]);
+  if (lint.code !== 0) failedCommand(`Checking the plist of '${name}'`, lint);
+
+  if (config.autoStart) {
+    await enable(name, system);
+    await bootstrap(name, system);
+  } else {
+    // Not loaded, and disabled so the next login or boot does not load it either.
+    await run(LAUNCHCTL, ['disable', target(name, system)]);
+  }
+  return { stdoutPath, stderrPath };
+};
+
+const remove = async (name, system) => {
+  const place = where(name, system);
+  await bootout(name, system, 'Unloading');
+  fs.rmSync(place.plist, { force: true });
+  fs.rmSync(place.support, { recursive: true, force: true });
+};
+
 /**
  * Registers (writes the plist and loads it) or unregisters (unloads it and removes the plist) a
- * service.
+ * service. A replace that fails puts the service it replaced back as it was.
  */
 export const manageService = async (register, config) => {
   const { name, system } = config;
@@ -260,49 +351,41 @@ export const manageService = async (register, config) => {
   mayChange(name, system, register ? 'register' : 'unregister');
 
   if (register) {
+    const twin = caseTwin(place.plist);
+    if (twin) fail(ErrorCode.EXISTS, `A service file '${twin}' is there, a name that differs from '${name}' only by case. Choose another name.`);
+
+    let previous = null;
     const loaded = await describe(name, system);
     if (fs.existsSync(place.plist) || loaded) {
       if (!config.replace) {
         fail(ErrorCode.EXISTS, `The service '${name}' is already registered (${fs.existsSync(place.plist) ? place.plist : `loaded in ${place.domain}`}). Unregister it first, or register with replace: true.`);
       }
-      await manageService(false, { name, system });
+      mayTouch(name, system, config, 'replace');
+      const environmentStat = fs.existsSync(place.environment) ? fs.lstatSync(place.environment) : null;
+      previous = {
+        plist: readFileSafely(place.plist),
+        environment: readFileSafely(place.environment),
+        environmentOwner: environmentStat ? { uid: environmentStat.uid, gid: environmentStat.gid } : undefined,
+        loaded: Boolean(loaded)
+      };
+      await remove(name, system);
     }
 
-    const owner = system && config.user ? await accountOf(config.user) : null;
-    ensureDirectory(path.dirname(place.plist));
-    ensureDirectory(place.logs, owner);
-    const stdoutPath = path.join(place.logs, 'stdout.log');
-    const stderrPath = path.join(place.logs, 'stderr.log');
-
-    writeAtomically(place.plist, renderPlist({
-      label: name,
-      description: config.description,
-      programArguments: config.command,
-      runAtLoad: config.autoStart,
-      restart: config.restart,
-      stdoutPath,
-      stderrPath,
-      workingDirectory: config.wdir,
-      userName: system ? config.user : undefined,
-      environment: config.env
-    }), Object.keys(config.env).length > 0);
-
-    const lint = await run(PLUTIL, ['-lint', place.plist]);
-    if (lint.code !== 0) {
-      fs.rmSync(place.plist, { force: true });
-      failedCommand(`Checking the plist of '${name}'`, lint);
-    }
-
+    let files;
     try {
-      if (config.autoStart) {
-        await enable(name, system);
-        await bootstrap(name, system);
-      } else {
-        // Not loaded, and disabled so the next login or boot does not load it either.
-        await run(LAUNCHCTL, ['disable', target(name, system)]);
-      }
+      files = await install(config);
     } catch (error) {
+      await bootout(name, system, 'Unloading').catch(() => {});
       fs.rmSync(place.plist, { force: true });
+      fs.rmSync(place.support, { recursive: true, force: true });
+      if (previous?.plist) {
+        if (previous.environment !== null) {
+          fs.mkdirSync(place.support, { recursive: true, mode: 0o755 });
+          writeFileSafely(place.environment, previous.environment, { mode: 0o600, owner: previous.environmentOwner });
+        }
+        writeFileSafely(place.plist, previous.plist);
+        if (previous.loaded) await run(LAUNCHCTL, ['bootstrap', place.domain, place.plist]);
+      }
       throw error;
     }
 
@@ -316,19 +399,16 @@ export const manageService = async (register, config) => {
       registered: true,
       status,
       configPath: place.plist,
-      logs: { stdout: stdoutPath, stderr: stderrPath }
+      ...(Object.keys(config.env).length > 0 ? { environmentPath: place.environment } : {}),
+      logs: { stdout: files.stdoutPath, stderr: files.stderrPath }
     };
   }
 
-  const exists = fs.existsSync(place.plist);
-  if (!exists && !(await describe(name, system))) {
+  if (!fs.existsSync(place.plist) && !(await describe(name, system))) {
     fail(ErrorCode.NOT_FOUND, `The service '${name}' is not registered (${place.plist} does not exist).`);
   }
-  if (await describe(name, system)) {
-    const result = await run(LAUNCHCTL, ['bootout', target(name, system)]);
-    if (result.code !== 0 && (await describe(name, system))) failedCommand(`Unloading the service '${name}'`, result);
-  }
-  fs.rmSync(place.plist, { force: true });
+  mayTouch(name, system, config, 'unregister');
+  await remove(name, system);
   return {
     name,
     platform: 'darwin',
@@ -341,12 +421,13 @@ export const manageService = async (register, config) => {
 };
 
 /** Starts (loads and runs) or stops (unloads) a registered service. */
-export const startStopService = async (start, name, system = true) => {
+export const startStopService = async (start, name, system = true, config = {}) => {
   const place = where(name, system);
   mayChange(name, system, start ? 'start' : 'stop');
   if (!fs.existsSync(place.plist)) {
     fail(ErrorCode.NOT_FOUND, `The service '${name}' is not registered (${place.plist} does not exist).`);
   }
+  mayTouch(name, system, config, start ? 'start' : 'stop');
 
   if (start) {
     await enable(name, system);
@@ -359,22 +440,20 @@ export const startStopService = async (start, name, system = true) => {
     return { name, platform: 'darwin', system, status };
   }
 
-  if (await describe(name, system)) {
-    const result = await run(LAUNCHCTL, ['bootout', target(name, system)]);
-    if (result.code !== 0 && (await describe(name, system))) failedCommand(`Stopping the service '${name}'`, result);
-  }
+  await bootout(name, system, 'Stopping');
   const plist = await readPlist(place.plist);
   if (plist && plist.RunAtLoad !== true) await run(LAUNCHCTL, ['disable', target(name, system)]);
   return { name, platform: 'darwin', system, status: await getServiceStatus(name, system) };
 };
 
 /** Lets launchd load the service at boot (a daemon) or at login (an agent). */
-export const enableService = async (name, system = true) => {
+export const enableService = async (name, system = true, config = {}) => {
   const place = where(name, system);
   mayChange(name, system, 'enable');
   if (!fs.existsSync(place.plist)) {
     fail(ErrorCode.NOT_FOUND, `The service '${name}' is not registered (${place.plist} does not exist).`);
   }
+  mayTouch(name, system, config, 'enable');
   const result = await run(LAUNCHCTL, ['enable', target(name, system)]);
   if (result.code !== 0) failedCommand(`Enabling the service '${name}'`, result);
   return { name, platform: 'darwin', system, enabled: true };

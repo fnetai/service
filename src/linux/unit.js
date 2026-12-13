@@ -21,6 +21,16 @@ export const execWord = (value) =>
 export const environmentAssignment = (key, value) =>
   `"${`${key}=${value}`.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/%/g, '%%')}"`;
 
+/**
+ * The file EnvironmentFile= names: one KEY="value" a line. systemd reads it as a shell would a
+ * double-quoted word: \, ", $ and ` are escaped. It is not shown by `systemctl show`, which shows
+ * Environment= to any user.
+ */
+export const renderEnvironmentFile = (environment) =>
+  `${Object.entries(environment)
+    .map(([key, value]) => `${key}="${String(value).replace(/[\\"$`]/g, (character) => `\\${character}`)}"`)
+    .join('\n')}\n`;
+
 /** A value systemd takes as it is, but with specifiers: % doubled. */
 const plain = (value) => String(value).replace(/%/g, '%%');
 
@@ -34,7 +44,9 @@ const RESTART = { always: 'always', 'on-failure': 'on-failure', never: 'no' };
  * @param {boolean} service.system - a system unit (multi-user.target) or a user unit (default.target)
  * @param {string} [service.user] - a system unit only
  * @param {string} [service.workingDirectory]
- * @param {Record<string, string>} [service.environment]
+ * @param {Record<string, string>} [service.environment] - written into the unit (visible to
+ *   every user through systemctl show); prefer environmentFile
+ * @param {string} [service.environmentFile] - the file of the variables
  * @returns {string}
  */
 export const renderUnit = (service) => {
@@ -52,6 +64,7 @@ export const renderUnit = (service) => {
   if (service.restart !== 'never') lines.push('RestartSec=2');
   if (service.system && service.user) lines.push(`User=${service.user}`);
   if (service.workingDirectory) lines.push(`WorkingDirectory=${plain(service.workingDirectory)}`);
+  if (service.environmentFile) lines.push(`EnvironmentFile=${plain(service.environmentFile)}`);
   for (const [key, value] of Object.entries(service.environment || {})) {
     lines.push(`Environment=${environmentAssignment(key, value)}`);
   }

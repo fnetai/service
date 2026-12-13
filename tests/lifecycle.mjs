@@ -12,6 +12,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { execFileSync } from 'node:child_process';
 import service from '../src/index.js';
 
 const system = process.argv.includes('--system');
@@ -60,6 +61,43 @@ const register = async (name, config) => {
 
 const tricky = ['two words', 'a&b<c>"d"', "it's", '$HOME', '100%', 'back\\slash'];
 
+/**
+ * A service of the test's name written by hand, as another tool would: never loaded or started.
+ * Returns false where the test cannot make one.
+ */
+function makeForeign(name) {
+  const platform = os.platform();
+  if (platform === 'darwin') {
+    const file = system ? `/Library/LaunchDaemons/${name}.plist` : path.join(os.homedir(), 'Library/LaunchAgents', `${name}.plist`);
+    fs.writeFileSync(file, `<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>Label</key><string>${name}</string><key>ProgramArguments</key><array><string>/usr/bin/true</string></array></dict></plist>\n`);
+    return file;
+  }
+  if (platform === 'linux') {
+    const dir = system ? '/etc/systemd/system' : path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'systemd/user');
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, `${name}.service`);
+    fs.writeFileSync(file, '[Unit]\nDescription=Not ours\n\n[Service]\nExecStart=/bin/true\n');
+    return file;
+  }
+  if (platform === 'win32') {
+    execFileSync('sc.exe', ['create', name, 'binPath=', 'C:\\Windows\\System32\\cmd.exe', 'start=', 'demand']);
+    return name;
+  }
+  return false;
+}
+
+function removeForeign(name) {
+  const platform = os.platform();
+  if (platform === 'darwin') {
+    fs.rmSync(system ? `/Library/LaunchDaemons/${name}.plist` : path.join(os.homedir(), 'Library/LaunchAgents', `${name}.plist`), { force: true });
+  } else if (platform === 'linux') {
+    const dir = system ? '/etc/systemd/system' : path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'systemd/user');
+    fs.rmSync(path.join(dir, `${name}.service`), { force: true });
+  } else if (platform === 'win32') {
+    try { execFileSync('sc.exe', ['delete', name]); } catch {}
+  }
+}
+
 async function main() {
   console.log(`# ${os.platform()} ${system ? 'system' : 'user'} services, runtime ${runtime}`);
   const wdir = fs.mkdtempSync(path.join(place, 'wdir-'));
@@ -69,7 +107,7 @@ async function main() {
   const main = `${prefix}.main`;
   const registered = await register(main, {
     command: [runtime, worker, ...tricky],
-    env: { WORKER_A: 'x<y & "z"', WORKER_B: '50% of $PATH' },
+    env: { WORKER_A: 'x<y & "z" it\'s `q` \\', WORKER_B: '50% of $PATH' },
     wdir
   });
   check('register returns registered: true', registered?.registered === true, registered);
@@ -78,7 +116,7 @@ async function main() {
   await sleep(1500);
   const logs = await call({ action: 'logs', name: main, lines: 20 });
   check('every argument arrives as written', logs.includes(`argv=${JSON.stringify(tricky)}`), logs);
-  check('every variable arrives as written', logs.includes(`env=${JSON.stringify({ A: 'x<y & "z"', B: '50% of $PATH' })}`), logs);
+  check('every variable arrives as written', logs.includes(`env=${JSON.stringify({ A: 'x<y & "z" it\'s `q` \\', B: '50% of $PATH' })}`), logs);
   check('it runs in its working directory', logs.includes(`cwd=${fs.realpathSync(wdir)}`) || logs.includes(`cwd=${wdir}`), logs);
   check('stderr is in the logs', logs.includes('worker stderr line'), logs);
 
@@ -86,11 +124,17 @@ async function main() {
   check('health: healthy, with a pid', health.healthy === true && Number.isInteger(health.pid), health);
 
   const inspect = await call({ action: 'inspect', name: main });
-  check('inspect gives the file', typeof inspect.configContent === 'string' && fs.existsSync(inspect.configPath), inspect);
+  check('inspect gives the file, and says it is ours', typeof inspect.configContent === 'string' && fs.existsSync(inspect.configPath) && inspect.registeredBy === '@fnet/service', inspect);
   if (os.platform() !== 'win32') {
-    const mode = fs.statSync(inspect.configPath).mode & 0o777;
-    check('a file with environment variables is readable by its owner only (0600)', mode === 0o600, mode.toString(8));
+    check('the variables are not in the plist or the unit (launchctl print and systemctl show show those)', !inspect.configContent.includes('x<y') && !inspect.configContent.includes('x&lt;y'), inspect.configContent);
+    const mode = fs.statSync(registered.environmentPath).mode & 0o777;
+    check('the file of the variables is readable by its owner only (0600)', mode === 0o600, mode.toString(8));
   }
+
+  const replaced = await call({ action: 'register', name: main, description: 'Replaced', command: [runtime, worker, 'replaced'], replace: true });
+  check('replace: true registers it again', replaced?.registered === true && (await until(main, 'running')) === 'running', replaced);
+  await sleep(1500);
+  check('…with the new command', (await call({ action: 'logs', name: main, lines: 5 })).includes('argv=["replaced"]'));
 
   let refused;
   try {
@@ -144,10 +188,28 @@ async function main() {
   await call({ action: 'unregister', name: done });
   made.delete(done);
 
-  // 4. What is refused before anything is touched.
+  // 4. A service this node did not register is left alone, unless the call says force: true.
+  const foreign = `${prefix}.foreign`;
+  const madeForeign = makeForeign(foreign);
+  if (madeForeign) {
+    let error;
+    try {
+      await call({ action: 'unregister', name: foreign });
+    } catch (thrown) {
+      error = thrown;
+    }
+    check('unregister of a service it did not register is refused (SERVICE_FOREIGN)', error?.code === 'SERVICE_FOREIGN', error?.message);
+    const inspected = await call({ action: 'inspect', name: foreign });
+    check('…inspect says it is not ours', inspected.registeredBy === null, inspected.registeredBy);
+    removeForeign(foreign);
+  }
+
+  // 5. What is refused before anything is touched.
   for (const [what, config, code] of [
     ['a name with a slash', { action: 'status', name: '../evil' }, 'SERVICE_INVALID'],
     ['a name with a space', { action: 'status', name: 'two words' }, 'SERVICE_INVALID'],
+    ['a name Windows keeps for a device', { action: 'status', name: 'NUL' }, 'SERVICE_INVALID'],
+    ['a name ending with a dot', { action: 'status', name: `${prefix}.` }, 'SERVICE_INVALID'],
     ['a program that is not there', { action: 'register', name: `${prefix}.missing`, description: 'x', command: ['/no/such/program'] }, 'SERVICE_INVALID'],
     ['an argument with a line break', { action: 'register', name: `${prefix}.newline`, description: 'x', command: [runtime, 'a\nb'] }, 'SERVICE_INVALID'],
     ['unregister of a service that is not there', { action: 'unregister', name: `${prefix}.nothing` }, 'SERVICE_NOT_FOUND']

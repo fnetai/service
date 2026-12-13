@@ -7,17 +7,19 @@
  * (loginctl enable-linger), which is what a service of a user that starts at boot needs.
  *
  * How the actions map:
- *   register    write the unit, daemon-reload; autoStart: enable --now
+ *   register    write the unit, daemon-reload, check it loaded; autoStart: enable --now
  *   start/stop  systemctl start / stop
  *   enable      systemctl enable
- *   status      systemctl show: LoadState, ActiveState, SubState, MainPID, ExecMainStatus
+ *   status      systemctl show: LoadState, ActiveState, SubState, MainPID, ExecMainStatus, Result
  *   logs        journalctl -u (--user for a service of a user)
  *
- * systemctl is called with --no-ask-password, so a call without root fails at once instead of
- * waiting for a password nobody types.
+ * Environment variables are in an EnvironmentFile readable by its owner only, not in the unit:
+ * `systemctl show -p Environment` shows the unit's variables to any user. systemctl is called
+ * with --no-ask-password, so a call without root fails at once instead of waiting for a password
+ * nobody types. The tools are run from the system's own folders, not found on the PATH.
  *
  * queries: how does @fnet/service run a service on Linux · systemd user service · linger · where
- * is the unit file of a service
+ * is the unit file of a service · EnvironmentFile
  */
 
 import fs from 'node:fs';
@@ -25,7 +27,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { ErrorCode, fail, failedCommand } from './core/errors.js';
 import { run, isRoot, sleep } from './core/run.js';
-import { renderUnit } from './linux/unit.js';
+import { readFileSafely, writeFileSafely } from './core/files.js';
+import { renderUnit, renderEnvironmentFile } from './linux/unit.js';
 
 export const ServiceStatus = {
   RUNNING: 'running',
@@ -34,10 +37,33 @@ export const ServiceStatus = {
   UNKNOWN: 'unknown'
 };
 
-const userUnits = () => path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'systemd/user');
+const MARK = '# Written by @fnet/service';
 
-const unitPath = (name, system) =>
-  system ? `/etc/systemd/system/${name}.service` : path.join(userUnits(), `${name}.service`);
+/**
+ * The shape @fnet/service 0.1.x wrote, line by line (it wrote no mark): a unit of that shape is
+ * taken as registered by this node, so services registered with 0.1.x can still be managed.
+ */
+const LEGACY = /^\[Unit\]\nDescription=.*\nAfter=network\.target\n\n\[Service\]\nExecStart=.*\nRestart=(always|no)\n(User=.*\n)?(WorkingDirectory=.*\n)?(Environment=".*"\n)?\n\[Install\]\nWantedBy=(multi-user|default)\.target$/;
+
+const SYSTEM_DIRS = ['/usr/bin', '/bin', '/usr/sbin', '/sbin'];
+const tool = (name) => {
+  for (const dir of SYSTEM_DIRS) {
+    const file = path.join(dir, name);
+    if (fs.existsSync(file)) return file;
+  }
+  fail(ErrorCode.UNSUPPORTED, `${name} is not in ${SYSTEM_DIRS.join(', ')}: this Linux does not run systemd.`);
+};
+
+const userConfig = () => process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config');
+
+const where = (name, system) => {
+  const support = system ? '/etc/fnet-service' : path.join(userConfig(), 'fnet-service');
+  return {
+    unit: system ? `/etc/systemd/system/${name}.service` : path.join(userConfig(), 'systemd/user', `${name}.service`),
+    support: path.join(support, name),
+    environment: path.join(support, name, 'environment')
+  };
+};
 
 /**
  * The user's manager is found through XDG_RUNTIME_DIR, which a session over SSH or a job may not
@@ -50,7 +76,7 @@ const userEnv = () => {
 };
 
 const systemctl = (system, args) =>
-  run('systemctl', [...(system ? ['--no-ask-password'] : ['--user']), ...args], system ? {} : { env: userEnv() });
+  run(tool('systemctl'), [...(system ? ['--no-ask-password'] : ['--user']), ...args], system ? {} : { env: userEnv() });
 
 const noUserManager = (result) =>
   /Failed to connect to (user scope )?bus|DBUS_SESSION_BUS_ADDRESS|XDG_RUNTIME_DIR/.test(result.stderr);
@@ -80,6 +106,25 @@ const mayChange = (name, system, action) => {
   }
 };
 
+/** Whose unit file it is: 'ours', 'legacy' (0.1.x), 'foreign', or null when there is none. */
+const ownership = (name, system) => {
+  const file = where(name, system).unit;
+  const text = readFileSafely(file);
+  if (text === null) return fs.existsSync(file) ? 'foreign' : null;
+  if (text.startsWith(MARK)) return 'ours';
+  if (LEGACY.test(text)) return 'legacy';
+  return 'foreign';
+};
+
+const mayTouch = (name, system, config, action) => {
+  if (ownership(name, system) === 'foreign' && !config.force) {
+    fail(
+      ErrorCode.FOREIGN,
+      `The unit '${name}.service' was not registered by @fnet/service (${where(name, system).unit}), so ${action} leaves it alone. Say force: true to ${action} it anyway.`
+    );
+  }
+};
+
 /** What systemd says of the unit. */
 const describe = async (name, system) => {
   const result = await systemctl(system, [
@@ -105,8 +150,11 @@ const describe = async (name, system) => {
 const statusOf = (unit) => {
   if (!unit || unit.load === 'not-found' || unit.load === undefined) return ServiceStatus.UNKNOWN;
   if (unit.active === 'failed') return ServiceStatus.FAILED;
-  // Waiting to be started again after it ended with a failure.
-  if (unit.active === 'activating' && unit.sub === 'auto-restart') return ServiceStatus.FAILED;
+  // Waiting to be started again: after a failure it is failed; after a clean end (restart:
+  // always) it is a running service between two runs.
+  if (unit.active === 'activating' && unit.sub === 'auto-restart') {
+    return unit.result && unit.result !== 'success' ? ServiceStatus.FAILED : ServiceStatus.RUNNING;
+  }
   if (unit.active === 'active' || unit.active === 'activating' || unit.active === 'reloading') return ServiceStatus.RUNNING;
   return ServiceStatus.STOPPED;
 };
@@ -117,7 +165,7 @@ export const getServiceStatus = async (name, system = true) => statusOf(await de
 /** The last lines the service wrote to the journal. */
 export const getServiceLogs = async (name, lines = 50, system = true) => {
   const args = [...(system ? [] : ['--user']), '-u', `${name}.service`, '--no-pager', '-o', 'short-iso', '-n', String(lines)];
-  const result = await run('journalctl', args, system ? {} : { env: userEnv() });
+  const result = await run(tool('journalctl'), args, system ? {} : { env: userEnv() });
   const text = result.stdout.trim();
   if (result.code !== 0 && !text) return `No logs found (journalctl: ${result.stderr.trim() || `exit ${result.code}`}).`;
   return text && !/^-- No entries --$/.test(text) ? text : 'No logs found.';
@@ -138,36 +186,23 @@ export const checkServiceHealth = async (name, system = true) => {
   return result;
 };
 
-/** The unit file of the service and where it is. */
+/** The unit file of the service, where it is, and whose it is. */
 export const inspectServiceConfig = async (name, system = true) => {
   for (const level of [system, !system]) {
-    const file = unitPath(name, level);
+    const file = where(name, level).unit;
     if (!fs.existsSync(file)) continue;
-    let configContent = null;
-    try {
-      configContent = fs.readFileSync(file, 'utf8');
-    } catch {
-      // Readable by its owner only (it holds environment variables).
-    }
     return {
       name,
       platform: 'linux',
       configType: 'Linux Systemd Service',
       configPath: file,
-      configContent,
+      configContent: readFileSafely(file),
       serviceLevel: level ? 'system' : 'user',
+      registeredBy: { ours: '@fnet/service', legacy: '@fnet/service 0.1.x', foreign: null }[ownership(name, level)],
       timestamp: new Date().toISOString()
     };
   }
   fail(ErrorCode.NOT_FOUND, `Service configuration for "${name}" not found in standard locations.`);
-};
-
-/** A unit with environment variables is readable by its owner only: a variable is often a key. */
-const writeAtomically = (file, content, secret) => {
-  const temporary = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(temporary, content, { mode: secret ? 0o600 : 0o644 });
-  fs.chmodSync(temporary, secret ? 0o600 : 0o644);
-  fs.renameSync(temporary, file);
 };
 
 const reload = async (name, system) => {
@@ -188,18 +223,77 @@ const waitFor = async (name, system, done, ms = 3000) => {
   return status;
 };
 
-/** Registers (writes the unit, enables it) or unregisters (stops, disables, removes it) a service. */
+/** Writes the files of a service, reloads systemd, and enables and starts it when asked. */
+const install = async (config) => {
+  const { name, system } = config;
+  const place = where(name, system);
+  const variables = Object.keys(config.env).length > 0;
+
+  if (variables) {
+    fs.mkdirSync(place.support, { recursive: true, mode: 0o700 });
+    // systemd reads the file itself, as root (or as the user, for a user's manager), before the
+    // program runs: it stays the registering account's.
+    writeFileSafely(place.environment, renderEnvironmentFile(config.env), { mode: 0o600 });
+  } else {
+    fs.rmSync(place.support, { recursive: true, force: true });
+  }
+
+  fs.mkdirSync(path.dirname(place.unit), { recursive: true });
+  writeFileSafely(place.unit, renderUnit({
+    description: config.description,
+    command: config.command,
+    restart: config.restart,
+    system,
+    user: config.user,
+    workingDirectory: config.wdir,
+    environmentFile: variables ? place.environment : undefined
+  }));
+
+  await reload(name, system);
+  // systemd reads the unit at the reload; one it cannot use is loaded as bad-setting or error.
+  const loaded = await describe(name, system);
+  if (loaded && loaded.load !== 'loaded') {
+    fail(ErrorCode.FAILED, `systemd did not accept the unit of '${name}' (LoadState=${loaded.load}). See: journalctl -b | grep '${name}.service'`);
+  }
+  if (config.autoStart) {
+    const result = await systemctl(system, ['enable', '--now', `${name}.service`]);
+    if (result.code !== 0) failedCommand(`Enabling and starting the service '${name}'`, result);
+  }
+};
+
+const remove = async (name, system) => {
+  const place = where(name, system);
+  const stop = await systemctl(system, ['disable', '--now', `${name}.service`]);
+  checkManager(name, stop);
+  fs.rmSync(place.unit, { force: true });
+  fs.rmSync(place.support, { recursive: true, force: true });
+  await reload(name, system);
+  await systemctl(system, ['reset-failed', `${name}.service`]);
+};
+
+/**
+ * Registers (writes the unit, enables it) or unregisters (stops, disables, removes it) a service.
+ * A replace that fails puts the service it replaced back as it was.
+ */
 export const manageService = async (register, config) => {
   const { name, system } = config;
-  const file = unitPath(name, system);
+  const place = where(name, system);
   mayChange(name, system, register ? 'register' : 'unregister');
 
   if (register) {
-    if (fs.existsSync(file)) {
+    let previous = null;
+    if (fs.existsSync(place.unit)) {
       if (!config.replace) {
-        fail(ErrorCode.EXISTS, `The service '${name}' is already registered (${file}). Unregister it first, or register with replace: true.`);
+        fail(ErrorCode.EXISTS, `The service '${name}' is already registered (${place.unit}). Unregister it first, or register with replace: true.`);
       }
-      await manageService(false, { name, system });
+      mayTouch(name, system, config, 'replace');
+      const before = await describe(name, system);
+      previous = {
+        unit: readFileSafely(place.unit),
+        environment: readFileSafely(place.environment),
+        running: before?.active === 'active' || before?.active === 'activating'
+      };
+      await remove(name, system);
     } else {
       // A unit of that name elsewhere (a package's, in /usr/lib/systemd) is not ours to shadow.
       const unit = await describe(name, system);
@@ -209,61 +303,56 @@ export const manageService = async (register, config) => {
     }
 
     if (system && config.user) {
-      const account = await run('id', ['-u', config.user]);
+      const account = await run(tool('id'), ['-u', config.user]);
       if (account.code !== 0) fail(ErrorCode.INVALID, `The user '${config.user}' is not an account of this system.`);
     }
 
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    writeAtomically(file, renderUnit({
-      description: config.description,
-      command: config.command,
-      restart: config.restart,
-      system,
-      user: config.user,
-      workingDirectory: config.wdir,
-      environment: config.env
-    }), Object.keys(config.env).length > 0);
-
     try {
-      await reload(name, system);
-      // systemd reads the unit at the reload; one it cannot use is loaded as bad-setting or error.
-      const loaded = await describe(name, system);
-      if (loaded && loaded.load !== 'loaded') {
-        fail(ErrorCode.FAILED, `systemd did not accept the unit of '${name}' (LoadState=${loaded.load}). See: journalctl -b | grep '${name}.service'`);
-      }
-      if (config.autoStart) {
-        const result = await systemctl(system, ['enable', '--now', `${name}.service`]);
-        if (result.code !== 0) failedCommand(`Enabling and starting the service '${name}'`, result);
-      }
+      await install(config);
     } catch (error) {
-      fs.rmSync(file, { force: true });
+      await systemctl(system, ['disable', '--now', `${name}.service`]);
+      fs.rmSync(place.unit, { force: true });
+      fs.rmSync(place.support, { recursive: true, force: true });
+      if (previous?.unit) {
+        if (previous.environment !== null) {
+          fs.mkdirSync(place.support, { recursive: true, mode: 0o700 });
+          writeFileSafely(place.environment, previous.environment, { mode: 0o600 });
+        }
+        writeFileSafely(place.unit, previous.unit);
+      }
       await systemctl(system, ['daemon-reload']);
+      if (previous?.unit) await systemctl(system, ['enable', ...(previous.running ? ['--now'] : []), `${name}.service`]);
       throw error;
     }
 
     const status = config.autoStart
       ? await waitFor(name, system, (s) => s !== ServiceStatus.STOPPED && s !== ServiceStatus.UNKNOWN, 2000)
       : ServiceStatus.STOPPED;
-    return { name, platform: 'linux', system, registered: true, status, configPath: file };
+    return {
+      name,
+      platform: 'linux',
+      system,
+      registered: true,
+      status,
+      configPath: place.unit,
+      ...(Object.keys(config.env).length > 0 ? { environmentPath: place.environment } : {})
+    };
   }
 
-  if (!fs.existsSync(file)) {
-    fail(ErrorCode.NOT_FOUND, `The service '${name}' is not registered (${file} does not exist).`);
+  if (!fs.existsSync(place.unit)) {
+    fail(ErrorCode.NOT_FOUND, `The service '${name}' is not registered (${place.unit} does not exist).`);
   }
-  const stop = await systemctl(system, ['disable', '--now', `${name}.service`]);
-  checkManager(name, stop);
-  fs.rmSync(file, { force: true });
-  await reload(name, system);
-  await systemctl(system, ['reset-failed', `${name}.service`]);
-  return { name, platform: 'linux', system, unregistered: true, configPath: file };
+  mayTouch(name, system, config, 'unregister');
+  await remove(name, system);
+  return { name, platform: 'linux', system, unregistered: true, configPath: place.unit };
 };
 
 /** Starts or stops a registered service. */
-export const startStopService = async (start, name, system = true) => {
+export const startStopService = async (start, name, system = true, config = {}) => {
   mayChange(name, system, start ? 'start' : 'stop');
-  if (!fs.existsSync(unitPath(name, system))) {
-    fail(ErrorCode.NOT_FOUND, `The service '${name}' is not registered (${unitPath(name, system)} does not exist).`);
-  }
+  const { unit } = where(name, system);
+  if (!fs.existsSync(unit)) fail(ErrorCode.NOT_FOUND, `The service '${name}' is not registered (${unit} does not exist).`);
+  mayTouch(name, system, config, start ? 'start' : 'stop');
   const result = await systemctl(system, [start ? 'start' : 'stop', `${name}.service`]);
   if (result.code !== 0) {
     checkManager(name, result);
@@ -276,11 +365,11 @@ export const startStopService = async (start, name, system = true) => {
 };
 
 /** Lets systemd start the service at boot (a system service) or when the user's manager starts. */
-export const enableService = async (name, system = true) => {
+export const enableService = async (name, system = true, config = {}) => {
   mayChange(name, system, 'enable');
-  if (!fs.existsSync(unitPath(name, system))) {
-    fail(ErrorCode.NOT_FOUND, `The service '${name}' is not registered (${unitPath(name, system)} does not exist).`);
-  }
+  const { unit } = where(name, system);
+  if (!fs.existsSync(unit)) fail(ErrorCode.NOT_FOUND, `The service '${name}' is not registered (${unit} does not exist).`);
+  mayTouch(name, system, config, 'enable');
   const result = await systemctl(system, ['enable', `${name}.service`]);
   if (result.code !== 0) {
     checkManager(name, result);

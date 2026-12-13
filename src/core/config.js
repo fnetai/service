@@ -25,6 +25,22 @@ export const RESTART = Object.freeze(['always', 'on-failure', 'never']);
  */
 export const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
+/**
+ * Names Windows keeps for devices (CON, NUL, COM1, ...), with or without an extension: a folder
+ * of that name cannot be made. Refused everywhere, so a name means the same on every platform.
+ */
+const DEVICE = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?$/i;
+
+/** Why a name is refused, or null. */
+export const nameProblem = (name) => {
+  if (typeof name !== 'string' || !name.trim()) return 'Service name is required';
+  if (!NAME.test(name)) return `Service name '${name}' is not allowed: letters, digits, '.', '_' and '-' only, starting with a letter or a digit, at most 128 characters`;
+  // Windows drops a dot at the end of a file name: 'foo.' would be the folder of 'foo'.
+  if (name.endsWith('.')) return `Service name '${name}' is not allowed: it must not end with '.'`;
+  if (DEVICE.test(name)) return `Service name '${name}' is not allowed: Windows keeps it for a device`;
+  return null;
+};
+
 const ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 // Characters no service file can hold: NUL, and line breaks, which would start a new line of a
@@ -82,6 +98,7 @@ export const resolveProgram = (program, wdir) => {
  * @property {boolean} autoStart
  * @property {'always' | 'on-failure' | 'never'} restart
  * @property {boolean} replace
+ * @property {boolean} force
  * @property {number} lines
  */
 
@@ -96,17 +113,14 @@ export const readConfig = (input) => {
   }
 
   const errors = [];
-  const { action, name, description, command, user, env, wdir, autoStart, restartOnFailure, restart, system, replace, lines } = input;
+  const { action, name, description, command, user, env, wdir, autoStart, restartOnFailure, restart, system, replace, force, lines } = input;
 
   if (!ACTIONS.includes(action)) {
     errors.push(`Invalid action '${action}'. Must be one of: ${ACTIONS.join(', ')}`);
   }
 
-  if (typeof name !== 'string' || !name.trim()) {
-    errors.push('Service name is required');
-  } else if (!NAME.test(name)) {
-    errors.push(`Service name '${name}' is not allowed: letters, digits, '.', '_' and '-' only, starting with a letter or a digit, at most 128 characters`);
-  }
+  const badName = nameProblem(name);
+  if (badName) errors.push(badName);
 
   const flag = (key, value) => {
     if (value !== undefined && typeof value !== 'boolean') errors.push(`${key} must be a boolean`);
@@ -115,6 +129,7 @@ export const readConfig = (input) => {
   flag('autoStart', autoStart);
   flag('restartOnFailure', restartOnFailure);
   flag('replace', replace);
+  flag('force', force);
 
   if (restart !== undefined && !RESTART.includes(restart)) {
     errors.push(`restart must be one of: ${RESTART.join(', ')}`);
@@ -133,6 +148,9 @@ export const readConfig = (input) => {
       errors.push('Service description is required');
     } else if (CONTROL.test(description)) {
       errors.push('Service description must be one line');
+    } else if (description.trim().endsWith('\\')) {
+      // A unit file line ending with a backslash goes on to the next line.
+      errors.push('Service description must not end with a backslash');
     }
 
     if (wdir !== undefined) {
@@ -140,6 +158,10 @@ export const readConfig = (input) => {
       else if (CONTROL.test(wdir)) errors.push('Working directory must not hold control characters');
       else if (!fs.existsSync(wdir) || !fs.statSync(wdir).isDirectory()) errors.push('Working directory does not exist');
       else resolvedWdir = path.resolve(wdir);
+      if (resolvedWdir && process.platform !== 'win32' && resolvedWdir.endsWith('\\')) {
+        errors.push('Working directory must not end with a backslash');
+        resolvedWdir = undefined;
+      }
     }
 
     if (!Array.isArray(command) || command.length === 0) {
@@ -154,6 +176,12 @@ export const readConfig = (input) => {
       } else {
         const program = resolveProgram(parts[0], resolvedWdir);
         if (!program) errors.push(`The program '${parts[0]}' is not found${path.isAbsolute(parts[0]) ? '' : ' (searched the PATH)'}, or it cannot be run`);
+        // Windows runs a .bat or .cmd file through cmd.exe, which reads & and | in its
+        // arguments: only a program file itself is taken. Windows also drops dots and spaces at
+        // the end of a name ('run.bat.' is run.bat), so the name is read as Windows reads it.
+        else if (process.platform === 'win32' && !/\.(exe|com)$/i.test(program.replace(/[. ]+$/, ''))) {
+          errors.push(`The program '${parts[0]}' is not an .exe or .com file. A batch file cannot take arguments safely; name the program it runs, or run cmd.exe yourself.`);
+        }
         else resolvedCommand = [program, ...parts.slice(1)];
       }
     }
@@ -174,7 +202,7 @@ export const readConfig = (input) => {
       }
     }
 
-    if (user !== undefined && (typeof user !== 'string' || !/^[A-Za-z0-9_][A-Za-z0-9._-]*\$?$/.test(user))) {
+    if (user !== undefined && (typeof user !== 'string' || !/^(NT AUTHORITY\\)?[A-Za-z0-9_][A-Za-z0-9._-]*\$?$/i.test(user))) {
       errors.push('User must be the name of an account');
     }
   }
@@ -197,6 +225,9 @@ export const readConfig = (input) => {
     // whenever it ends ("if it fails or stops"), false never. restart says it more precisely.
     restart: restart ?? (restartOnFailure === false ? 'never' : 'always'),
     replace: replace ?? false,
+    // Acting on a service this node did not write (one of the system, of a package, of another
+    // tool) is refused unless the call says force: true.
+    force: force ?? false,
     lines: lines ?? 50
   };
 };
