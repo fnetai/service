@@ -143,12 +143,18 @@ export const inspectServiceConfig = async (name, system = true) => {
   for (const level of [system, !system]) {
     const file = unitPath(name, level);
     if (!fs.existsSync(file)) continue;
+    let configContent = null;
+    try {
+      configContent = fs.readFileSync(file, 'utf8');
+    } catch {
+      // Readable by its owner only (it holds environment variables).
+    }
     return {
       name,
       platform: 'linux',
       configType: 'Linux Systemd Service',
       configPath: file,
-      configContent: fs.readFileSync(file, 'utf8'),
+      configContent,
       serviceLevel: level ? 'system' : 'user',
       timestamp: new Date().toISOString()
     };
@@ -156,9 +162,11 @@ export const inspectServiceConfig = async (name, system = true) => {
   fail(ErrorCode.NOT_FOUND, `Service configuration for "${name}" not found in standard locations.`);
 };
 
-const writeAtomically = (file, content) => {
+/** A unit with environment variables is readable by its owner only: a variable is often a key. */
+const writeAtomically = (file, content, secret) => {
   const temporary = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(temporary, content, { mode: 0o644 });
+  fs.writeFileSync(temporary, content, { mode: secret ? 0o600 : 0o644 });
+  fs.chmodSync(temporary, secret ? 0o600 : 0o644);
   fs.renameSync(temporary, file);
 };
 
@@ -214,7 +222,7 @@ export const manageService = async (register, config) => {
       user: config.user,
       workingDirectory: config.wdir,
       environment: config.env
-    }));
+    }), Object.keys(config.env).length > 0);
 
     try {
       await reload(name, system);

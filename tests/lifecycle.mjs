@@ -87,6 +87,10 @@ async function main() {
 
   const inspect = await call({ action: 'inspect', name: main });
   check('inspect gives the file', typeof inspect.configContent === 'string' && fs.existsSync(inspect.configPath), inspect);
+  if (os.platform() !== 'win32') {
+    const mode = fs.statSync(inspect.configPath).mode & 0o777;
+    check('a file with environment variables is readable by its owner only (0600)', mode === 0o600, mode.toString(8));
+  }
 
   let refused;
   try {

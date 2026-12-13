@@ -167,12 +167,18 @@ export const inspectServiceConfig = async (name) => {
     fail(ErrorCode.NOT_FOUND, `Service "${name}" not found or cannot be accessed: ${(qc.stderr || qc.stdout).trim()}`);
   }
   const { config } = where(name);
+  let configContent = qc.stdout;
+  try {
+    if (fs.existsSync(config)) configContent = fs.readFileSync(config, 'utf8');
+  } catch {
+    // Readable by SYSTEM and the Administrators only (it holds environment variables).
+  }
   return {
     name,
     platform: 'win32',
     configType: 'Windows Service',
     configPath: fs.existsSync(config) ? config : null,
-    configContent: fs.existsSync(config) ? fs.readFileSync(config, 'utf8') : qc.stdout,
+    configContent,
     serviceManager: qc.stdout,
     serviceLevel: 'system',
     timestamp: new Date().toISOString()
@@ -277,6 +283,12 @@ export const manageService = async (register, config) => {
       stderr: path.join(place.logs, 'stderr.log'),
       hostLog: path.join(place.logs, 'host.log')
     }, null, 2), 'utf8');
+    // service.json holds the environment: readable by SYSTEM, the Administrators and the
+    // account the service runs as, not by every user as the rest of the folder is.
+    await icacls(place.config, [
+      '/inheritance:r', '/q',
+      '/grant:r', `${SID.SYSTEM}:F`, `${SID.ADMINISTRATORS}:F`, ...(account.sid ? [`${account.sid}:R`] : [])
+    ]);
 
     try {
       await sc(`Creating the service '${name}'`, [

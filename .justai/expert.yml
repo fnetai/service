@@ -1,0 +1,18 @@
+# What this repo tells the Flownet expert about itself.
+#
+# Everything under .justai/ is synced by fnetai/expert-sync into the `flownet` dataset (the
+# action's default, so no `dataset:` line). .justai/expert/reference/service.md is the reference
+# for the node: written for someone, a developer or an agent, who runs a program as a service of
+# the operating system, from code, a flow, the terminal, or an assistant.
+#
+# Sources synced with it:
+#
+#   src/                 the node: one module per service manager, and the core every platform
+#                        shares (what is checked, how a command runs, the errors)
+#   tests/lifecycle.mjs  the lifecycle every platform passes in CI: what each action does, shown
+#                        by what is checked
+sources:
+  - dir: src
+    patterns: ["*.js"]
+  - dir: tests
+    patterns: ["lifecycle.mjs"]

@@ -191,12 +191,18 @@ export const inspectServiceConfig = async (name, system = true) => {
     const file = where(name, level).plist;
     if (!fs.existsSync(file)) continue;
     const loaded = await describe(name, level);
+    let configContent = null;
+    try {
+      configContent = fs.readFileSync(file, 'utf8');
+    } catch {
+      // Readable by its owner only (it holds environment variables).
+    }
     return {
       name,
       platform: 'darwin',
       configType: level ? 'macOS LaunchDaemon (System)' : 'macOS LaunchAgent (User)',
       configPath: file,
-      configContent: fs.readFileSync(file, 'utf8'),
+      configContent,
       serviceLevel: level ? 'system' : 'user',
       loaded: Boolean(loaded),
       timestamp: new Date().toISOString()
@@ -217,9 +223,14 @@ const accountOf = async (user) => {
   return { uid: Number(uid.stdout.trim()), gid: Number(gid.stdout.trim()) };
 };
 
-const writeAtomically = (file, content) => {
+/**
+ * A plist with environment variables is readable by its owner only: a variable is often a key,
+ * and a LaunchAgent's folder is readable by every user of the Mac.
+ */
+const writeAtomically = (file, content, secret) => {
   const temporary = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(temporary, content, { mode: 0o644 });
+  fs.writeFileSync(temporary, content, { mode: secret ? 0o600 : 0o644 });
+  fs.chmodSync(temporary, secret ? 0o600 : 0o644);
   fs.renameSync(temporary, file);
 };
 
@@ -274,7 +285,7 @@ export const manageService = async (register, config) => {
       workingDirectory: config.wdir,
       userName: system ? config.user : undefined,
       environment: config.env
-    }));
+    }), Object.keys(config.env).length > 0);
 
     const lint = await run(PLUTIL, ['-lint', place.plist]);
     if (lint.code !== 0) {
